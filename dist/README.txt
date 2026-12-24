@@ -7,6 +7,11 @@ Close the game and wait for OSPlus to exit before installing or updating.
 If you previously installed a private Practice add-on, use the add-on's
 uninstaller first. Keep your saved setups and other local data.
 
+After an Omega Strikers update, the installer may warn that the new build
+hasn't been tested yet. Installation continues automatically. If it stops
+on steam_api64.dll, check for an OSPlus update. Free Practice needs a
+compatible Steam library supplied by the game.
+
 FREE PRACTICE
 -------------
 
@@ -37,7 +42,7 @@ deploys everything you need (UE4SS + the mod). If auto-detection fails,
 it'll ask you to paste your game path.
 
 This build supports a fresh install or an update from the official
-OSPlus 0.4.1 package. If the installer reports a file conflict, keep
+OSPlus 0.4.1 or 0.5.0 package. If the installer reports a file conflict, keep
 the message. Restore modified files from the original package before
 retrying. Use the matching uninstaller for older builds.
 

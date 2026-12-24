@@ -310,8 +310,19 @@ function Invoke-OSPlusRelease {
     if (!$removing) {
         $exe = Resolve-SafeChild $bin 'OmegaStrikers-Win64-Shipping.exe'
         $steam = Resolve-SafeChild $game 'Engine/Binaries/ThirdParty/Steamworks/Steamv153/Win64/steam_api64.dll'
-        if ((Get-Digest $exe) -cne $gameHash -or (Get-Digest $steam) -cne $steamHash) {
-            throw 'Unsupported Omega Strikers or Steam build. Use the OSPlus package for your game version.'
+        # The game hash identifies the build used for the asset catalog. Only
+        # the Steam library is also pinned by the native Practice helper.
+        $installedGame = Get-Digest $exe
+        if (!$installedGame -or ([IO.FileInfo]::new($exe)).Length -eq 0) {
+            throw "Missing, empty or inaccessible game executable: $exe"
+        }
+        $installedSteam = Get-Digest $steam
+        if (!$installedSteam) { throw "Missing or inaccessible Steam library: $steam" }
+        if ($installedSteam -cne $steamHash) {
+            throw "Free Practice requires a different steam_api64.dll. Check for an OSPlus update. File: $steam"
+        }
+        if ($installedGame -cne $gameHash) {
+            Write-Warning 'This Omega Strikers build has not been tested with OSPlus. Continuing.'
         }
         foreach ($name in 'OmegaStrikersExplorer','OmegaStrikersTest') {
             if (Test-Path -LiteralPath (Resolve-SafeChild $mods "$name/enabled.txt")) { throw "Disable $name before installing." }

@@ -244,10 +244,20 @@ def run(game, root, action, remove_runtime=False):
     runtime_src = child(root, "ue4ss-files")
     fresh = not runtime.exists()
     if not removing:
-        for path, digest in ((child(win, "OmegaStrikers-Win64-Shipping.exe"), GAME),
-                             (child(game, STEAM_PATH), STEAM),
-                             (child(root, "ue4ss-files/UE4SS.dll") if fresh else runtime, UE4SS)):
-            require(checksum(path) == digest, f"Unsupported or missing binary: {path}")
+        # The catalog records the tested game build. The native Practice
+        # helper separately requires the exact Steam library it loads.
+        exe = child(win, "OmegaStrikers-Win64-Shipping.exe")
+        installed_game = checksum(exe)
+        require(installed_game and exe.stat().st_size, f"Missing, empty or inaccessible game executable: {exe}")
+        steam = child(game, STEAM_PATH)
+        installed_steam = checksum(steam)
+        require(installed_steam, f"Missing or inaccessible Steam library: {steam}")
+        require(installed_steam == STEAM,
+                f"Free Practice requires a different steam_api64.dll. Check for an OSPlus update. File: {steam}")
+        if installed_game != GAME:
+            print("[WARNING] This Omega Strikers build has not been tested with OSPlus. Continuing.", file=sys.stderr)
+        loader = child(runtime_src, "UE4SS.dll") if fresh else runtime
+        require(checksum(loader) == UE4SS, f"Unsupported or missing binary: {loader}")
         require(not child(mods, "OmegaStrikersExplorer/enabled.txt").exists(), "Disable OmegaStrikersExplorer first.")
         for rel in ("dwmapi.dll", "Mods/BPModLoaderMod/Scripts/main.lua"):
             require(checksum(child(runtime_src if fresh else win, rel)), f"Missing required runtime file: {rel}")

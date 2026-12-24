@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.1 - 2026-12-24
+
+- Let Windows and Linux players install OSPlus after a game update changes
+  the Omega Strikers executable. The installer warns about untested builds
+  and continues automatically.
+- Report missing game files and incompatible Steam libraries separately.
+  Gameplay and Free Practice are unchanged.
+
+[English and Brazilian Portuguese patch notes](docs/releases/0.5.1-patch-notes.md)
+
 ## 0.5.0 - 2026-12-24
 
 - Add Free Practice from Home and mode selection, with matchmaking from

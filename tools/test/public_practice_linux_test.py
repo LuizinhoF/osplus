@@ -83,6 +83,7 @@ class Installer(unittest.TestCase):
         result = subprocess.run(["bash", str(self.pkg / (action + ".sh")), str(self.game)],
                                 text=True, input=answers, capture_output=True, timeout=15)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result
 
     def reject(self, action="install"):
         before = snapshot(self.game)
@@ -167,9 +168,29 @@ class Installer(unittest.TestCase):
         self.shell("uninstall")
         self.assertEqual(restore.read_bytes(), b'{"state":"restored"}')
 
-    def test_unsupported_game_steam_ue4ss_symlink(self):
-        for binary in (self.game / app.STEAM_PATH, self.win / "OmegaStrikers-Win64-Shipping.exe",
-                       self.pkg / "ue4ss-files/UE4SS.dll"):
+    def test_new_game_build_warns_and_installs(self):
+        exe = self.win / "OmegaStrikers-Win64-Shipping.exe"
+        exe.write_bytes(b"new game patch")
+        result = self.shell("install")
+        self.assertIn("has not been tested", result.stderr)
+        self.assertEqual(exe.read_bytes(), b"new game patch")
+        self.assertTrue((self.base / "version.json").is_file())
+        exe.write_bytes(b"fixture")
+        self.assertNotIn("has not been tested", self.shell("install").stderr)
+        self.shell("uninstall")
+
+    def test_missing_game_or_steam_file(self):
+        exe = self.win / "OmegaStrikers-Win64-Shipping.exe"
+        exe.unlink()
+        self.reject()
+        put(exe, b"")
+        self.reject()
+        put(exe)
+        (self.game / app.STEAM_PATH).unlink()
+        self.reject()
+
+    def test_unsupported_steam_ue4ss_symlink(self):
+        for binary in (self.game / app.STEAM_PATH, self.pkg / "ue4ss-files/UE4SS.dll"):
             binary.write_bytes(b"updated")
             self.reject()
             binary.write_bytes(b"fixture")

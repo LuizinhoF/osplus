@@ -4,7 +4,8 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Package,[string]$LegacyMod)
 $ErrorActionPreference='Stop'
-$root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../.codex-work/release-050/windows'))
+# Keep the synthetic Steam path within Windows PowerShell 5.1 file limits, even in a nested release checkout.
+$root=[IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) 'OSPlus-Installer-Tests'))
 $test=Join-Path $root ('test-'+[guid]::NewGuid().ToString('N'))
 $pkg=Join-Path $test 'OSPlus release'
 $game=Join-Path $test "Synthetic player's Steam game!"
@@ -33,7 +34,7 @@ function Get-FixtureImage {
         $_.FullName + '=' + (Get-FileHash -LiteralPath $_.FullName).Hash
     }) -join ';')
 }
-function Invoke-Fixture($action, $fail='') {
+function Invoke-Fixture($action, $fail='', $warning=$false) {
     if($fail -or $action -eq 'Preflight'){$before=Get-FixtureImage}
     $previous=$ErrorActionPreference
     $ErrorActionPreference='Continue'
@@ -43,6 +44,9 @@ function Invoke-Fixture($action, $fail='') {
     if($fail) {
         if($code -eq 0 -or ($out -join ' ') -notmatch $fail) { throw "Expected '$fail' in $action (got $code): $out" }
     } elseif($code -ne 0){throw "Unexpected $action failure: $out"}
+    elseif ((($out -join ' ') -match 'has not been tested') -ne $warning) {
+        throw "Unexpected game compatibility warning state for $action : $out"
+    }
     if($fail -or $action -eq 'Preflight'){ Assert-Fixture ((Get-FixtureImage) -ceq $before) ("$action $fail".Trim()+' leaves game files intact') }
 }
 
@@ -54,14 +58,24 @@ try {
     Write-FixtureFile (Join-Path $game 'OmegaStrikers.exe') 'fixture'
     Write-FixtureFile $exe 'synthetic shipping binary'
     Write-FixtureFile $steam 'synthetic steam dll'
-    # Replace comparisons only in the temporary fixture copy, keeping the
-    # genuine manifest, UE4SS, dependency paths, and content hashes.
+    # Stub process discovery in this temporary copy only. The fixture never
+    # targets the live game, even if a real session happens to be running.
     $program=[IO.File]::ReadAllText($entry)
-    $program=$program.Replace('(Get-Digest $exe) -cne $gameHash',("(Get-Digest `$exe) -cne '"+(Get-FileHash $exe).Hash.ToLowerInvariant()+"'"))
-    $program=$program.Replace('(Get-Digest $steam) -cne $steamHash',("(Get-Digest `$steam) -cne '"+(Get-FileHash $steam).Hash.ToLowerInvariant()+"'"))
+    $program=$program.Replace('Get-Process -Name', 'Get-FixtureProcess -Name')
+    $program=$program.Replace('function Assert-GameClosed', 'function Get-FixtureProcess { return $false }
+function Assert-GameClosed')
+    # Keep package provenance and UE4SS checks intact.
+    $program=$program.Replace('$installedGame -cne $gameHash',("`$installedGame -cne '"+(Get-FileHash $exe).Hash.ToLowerInvariant()+"'"))
+    $program=$program.Replace('$installedSteam -cne $steamHash',("`$installedSteam -cne '"+(Get-FileHash $steam).Hash.ToLowerInvariant()+"'"))
+    Write-FixtureFile $entry ($program.Replace('Get-FixtureProcess { return $false }','Get-FixtureProcess { return $true }'))
+    Invoke-Fixture Install 'Close Omega Strikers'
     Write-FixtureFile $entry $program
-    Write-FixtureFile $exe 'unsupported'
-    Invoke-Fixture Install 'Unsupported Omega'
+    [IO.File]::Delete($exe)
+    Invoke-Fixture Install 'Missing, empty or inaccessible game executable'
+    Write-FixtureFile $exe ''
+    Invoke-Fixture Install 'Missing, empty or inaccessible game executable'
+    Write-FixtureFile $exe 'new game patch'
+    Invoke-Fixture Preflight -warning $true
     Write-FixtureFile $exe 'synthetic shipping binary'
     Write-FixtureFile "$bin/UE4SS.dll" 'wrong'
     Invoke-Fixture Install 'Expected UE4SS'
@@ -72,7 +86,10 @@ try {
     Invoke-Fixture Install 'damaged'
     [IO.File]::WriteAllBytes($sums,$hashes)
     Invoke-Fixture Preflight
-    Invoke-Fixture Install
+    Write-FixtureFile $exe 'new game patch'
+    Invoke-Fixture Install -warning $true
+    Assert-Fixture ([IO.File]::Exists("$base/version.json") -and [IO.File]::ReadAllText($exe) -ceq 'new game patch') 'Untested game patch warns and installs without modifying the executable'
+    Write-FixtureFile $exe 'synthetic shipping binary'
     $baseRecord=Get-Content -Raw -LiteralPath "$base/.osplus-public.json"|ConvertFrom-Json
     $record=Get-Content -Raw -LiteralPath "$party/.osplus-public.json"|ConvertFrom-Json
     Assert-Fixture (@($record.files.PSObject.Properties).Count -eq 58 -and @($baseRecord.files.PSObject.Properties).Count -eq 24) '58 Practice and 24 base ownership records'
@@ -94,8 +111,10 @@ try {
     Write-FixtureFile $txt ($lines.Replace('BPModLoaderMod : 1','BPModLoaderMod : 0'))
     Invoke-Fixture Install 'Enable BPModLoaderMod'
     [IO.File]::WriteAllBytes($txt,$orig)
+    [IO.File]::Delete($steam)
+    Invoke-Fixture Install 'Missing or inaccessible Steam library'
     Write-FixtureFile $steam 'wrong'
-    Invoke-Fixture Install 'Unsupported Omega'
+    Invoke-Fixture Install 'steam_api64\.dll'
     Write-FixtureFile $steam 'synthetic steam dll'
     $copy=[IO.File]::ReadAllBytes("$party/Scripts/main.lua")
     Write-FixtureFile "$party/Scripts/main.lua" 'modified'
