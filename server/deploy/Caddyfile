@@ -11,6 +11,9 @@ play-osplus.duckdns.org {
     # Compress text responses (mostly for /health).
     encode gzip
 
+    # Unlisted setup codes are read capabilities. Exclude setup URLs.
+    log_skip /api/setups/*
+
     # Proxy everything to the local Node relay. WS upgrade is handled
     # automatically when the request carries Upgrade: websocket.
     reverse_proxy 127.0.0.1:3000

@@ -7,7 +7,8 @@
  *
  * Verify path on every authenticated request:
  *   1. Pull `Authorization: Bearer <token>` (case-insensitive scheme).
- *   2. Walk every row in `auth_tokens`, scrypt-hash the supplied token with
+ *   2. For setup writes, select the requested owner's token only. For
+ *      profile requests, walk every row in `auth_tokens`. Hash the token with
  *      that row's salt, and `timingSafeEqual` against the row's hash. The
  *      first match wins; the row's `prometheus_id` becomes `req.prometheusId`.
  *   3. Touch `last_seen_at` on the matched row.
@@ -25,12 +26,8 @@
  *   column for lookup, scrypt-verify only on the matched row" pattern. Not
  *   needed at MVP scale; revisit when N approaches the cliff.
  *
- * Cross-PID protection happens in the route handlers, not here — middleware
- * only proves "this request carries a known token." Routes that take a
- * `{prometheusId}` path parameter must verify it equals `req.prometheusId`
- * and respond `403` on mismatch.
- *
- * `pair` is the lone unauthenticated route — the request *is* the pairing.
+ * Routes using the unscoped verifier must reject cross-PID requests.
+ * Pairing and reading an unlisted setup by its share code are public.
  */
 
 const crypto = require("crypto");
@@ -67,13 +64,16 @@ function createAuthMiddleware({ db, log }) {
   const selectAllTokens = db.prepare(
     "SELECT prometheus_id, token_hash, scrypt_salt FROM auth_tokens"
   );
+  const selectOwnerToken = db.prepare(
+    "SELECT prometheus_id, token_hash, scrypt_salt FROM auth_tokens WHERE prometheus_id = ?"
+  );
   const touchLastSeen = db.prepare(
     "UPDATE auth_tokens SET last_seen_at = ? WHERE prometheus_id = ?"
   );
 
   // Resolves to { ok, prometheusId, status, error }. Never throws on bad
   // input — wire boundary, log + drop per node-conventions.
-  async function authenticate(req) {
+  async function authenticate(req, owner) {
     const token = extractBearer(req);
     if (!token) {
       return { ok: false, status: 401, error: "missing or malformed Authorization header" };
@@ -81,7 +81,7 @@ function createAuthMiddleware({ db, log }) {
 
     let rows;
     try {
-      rows = selectAllTokens.all();
+      rows = owner === undefined ? selectAllTokens.all() : selectOwnerToken.all(owner);
     } catch (err) {
       log(`[AUTH] DB read failed: ${err.message}`);
       return { ok: false, status: 500, error: "internal error" };

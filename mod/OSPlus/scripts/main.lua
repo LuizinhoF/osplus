@@ -178,18 +178,24 @@ update_notification.onMapLoaded()
 
 local tickLoopStarted = false
 
-LoopAsync(30, function()
+-- Inbox callbacks touch widgets and can synchronously load notification audio.
+-- Keep all engine-facing polling on the game thread, including that dispatch.
+LoopInGameThreadWithDelay(30, function()
     if not tickLoopStarted then
         tickLoopStarted = true
-        log.log("[TICK] Tick loop running")
+        log.log("[TICK] Game-thread polling loop running")
     end
 
     pcall(chat.tickMatchProbe)
     pcall(chat.pollPending)
     pcall(i18n.tick)
     pcall(profile.tick)
-    ipc.poll()
+    pcall(ipc.poll)
+end)
 
+-- File-only liveness must continue while loading stalls the game thread.
+LoopAsync(cfg.HEARTBEAT_INTERVAL_MS, function()
+    pcall(ipc.writeHeartbeat)
     return false
 end)
 

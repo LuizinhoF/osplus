@@ -1,3 +1,11 @@
+[CmdletBinding()]
+param(
+    [string]$PakPath = "$PSScriptRoot/.codex-work/packaged/OSPlus.pak",
+    [string]$PracticeBundle = "$PSScriptRoot/.codex-work/packaged/practice",
+    [string]$TransportPath = "$PSScriptRoot/.codex-work/packaged/party_practice_transport.exe",
+    [string]$OutputDirectory
+)
+
 $ErrorActionPreference = "Stop"
 
 . "$PSScriptRoot\tools\_lib.ps1"
@@ -16,6 +24,14 @@ $UE4SS_SRC   = "$ROOT\ue4ss-bundle"
 $ZIP_OUT     = "$ROOT\dist\OSPlus.zip"
 $VERSION_SRC = "$ROOT\dist\version.json"
 
+# Candidate builds never replace the last distribution or a previous candidate.
+if ($OutputDirectory) {
+    $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+    if (Test-Path -LiteralPath $out) { throw "Use a new candidate directory: $out" }
+    $DIST = Join-Path $out 'OSPlus'
+    $ZIP_OUT = Join-Path $out 'OSPlus.zip'
+}
+
 if (-not (Test-Path -LiteralPath $VERSION_SRC -PathType Leaf)) {
     throw "Release manifest not found at $VERSION_SRC"
 }
@@ -31,12 +47,33 @@ if ($releaseVersion -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*
     throw "Release manifest version must be a stable MAJOR.MINOR.PATCH value: '$releaseVersion'"
 }
 
-# Final dist requires the new OSPlus.pak. The legacy OmegaStrikersMod.pak
-# is detected only so we can give a clear error if someone forgot to re-cook
-# after the UE editor folder rename (see docs/UE_PROJECT_MIGRATION.md).
-$PAK_NEW     = "F:\SteamLibrary\steamapps\common\OmegaStrikers\OmegaStrikers\Content\Paks\LogicMods\OSPlus.pak"
-$PAK_LEGACY  = "F:\SteamLibrary\steamapps\common\OmegaStrikers\OmegaStrikers\Content\Paks\LogicMods\OmegaStrikersMod.pak"
-$PAK_SRC     = $PAK_NEW
+# Build from an explicit artifact, never from whichever mod is installed.
+# Resolve this before cleaning dist or spending time rebuilding the sidecar.
+$PAK_SRC = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PakPath)
+if (-not (Test-Path -LiteralPath $PAK_SRC -PathType Leaf) -or (Get-Item -LiteralPath $PAK_SRC).Length -eq 0) {
+    throw "Packaged OSPlus.pak is missing or empty: $PAK_SRC. Cook and run ue-assets/package_logicmod.ps1 first, or supply -PakPath."
+}
+if ($PAK_SRC -match '(?i)[\\/]Content[\\/]Paks(?:[\\/]|$)') {
+    throw 'PakPath must be a standalone build artifact, outside the game Content/Paks directory.'
+}
+if ($PAK_SRC.StartsWith(([IO.Path]::GetFullPath($DIST) + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'PakPath must be outside dist/OSPlus, which this build replaces.'
+}
+Write-Ok "Pak input: $PAK_SRC"
+$includePractice = [version]$releaseVersion -ge [version]'0.5.0'
+if ($includePractice) {
+    if (-not (Test-Path -LiteralPath $PracticeBundle -PathType Container)) {
+        throw 'Free Practice requires a reviewed schema 20 bundle. Supply -PracticeBundle and -TransportPath.'
+    }
+    . "$PSScriptRoot/tools/release/practice_payload.ps1"
+    $practice = Get-ReleasePracticePlan -Root $ROOT -Bundle $PracticeBundle -Transport $TransportPath -Version $releaseVersion
+    $distPrefix = [IO.Path]::GetFullPath($DIST) + [IO.Path]::DirectorySeparatorChar
+    foreach ($file in $practice.Files) {
+        if ($file.Source.StartsWith($distPrefix,[StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Practice input must be outside the distribution staging directory.'
+        }
+    }
+}
 
 function Convert-ToSignedZipAttributes {
     param([Parameter(Mandatory=$true)][int]$UnixMode)
@@ -169,10 +206,14 @@ function New-DistributionZip {
 
 Write-Step "[1/7] Cleaning dist folder"
 try {
-    if (Test-Path $DIST) { Remove-Item $DIST -Recurse -Force -ErrorAction Stop }
+    $resolvedDist = [IO.Path]::GetFullPath($DIST)
+    if (-not $OutputDirectory -and $resolvedDist -ne [IO.Path]::GetFullPath((Join-Path $ROOT 'dist/OSPlus'))) {
+        throw 'Refusing to clean a directory outside the expected dist/OSPlus output.'
+    }
+    if (-not $OutputDirectory -and (Test-Path -LiteralPath $resolvedDist)) { Remove-Item -LiteralPath $resolvedDist -Recurse -Force -ErrorAction Stop }
     Write-Ok "Dist folder cleaned"
 } catch {
-    Write-Warn2 "Could not fully clean, overwriting in place"
+    throw "Could not prepare a clean distribution directory: $_"
 }
 New-Item -Path "$DIST\mod\scripts"  -ItemType Directory -Force | Out-Null
 New-Item -Path "$DIST\mod\sidecar"  -ItemType Directory -Force | Out-Null
@@ -186,7 +227,9 @@ New-Item -Path "$DIST\mod\data\localization\screens" -ItemType Directory -Force 
 Write-Step "[2/7] Copying Lua scripts"
 $SCRIPT_EXCLUDE_PATTERNS = @(
     "swap_test_*.lua",
-    "probe_*.lua"
+    "probe_*.lua",
+    "practice_*.lua",
+    "game_content_catalog*.lua"
 )
 Get-ChildItem "$SCRIPTS_SRC\*.lua" -File |
     Where-Object {
@@ -208,6 +251,11 @@ Write-Ok "Copied $dataCount data file(s)"
 
 Write-Step "[3/7] Building sidecar exe"
 
+if ($includePractice) {
+    # The reviewed setup-sharing sidecar is part of the 64 verified files.
+    # It is copied once, with the rest of the Practice plan, below.
+    Write-Ok "Using prebuilt OSPlus.exe from the verified Practice bundle"
+} else {
 Push-Location $SIDECAR_SRC
 # npm/esbuild/postject emit informational lines on stderr that PS treats as
 # errors when $ErrorActionPreference = Stop. Switch to Continue around the
@@ -236,6 +284,7 @@ try {
 }
 
 Copy-Item "$SIDECAR_SRC\OSPlus.exe"          "$DIST\mod\sidecar\" -Force
+}
 Copy-Item "$SIDECAR_SRC\launch_hidden.vbs"   "$DIST\mod\sidecar\" -Force
 
 # Default config — points at the production OSPlus relay. Users who want
@@ -251,26 +300,8 @@ Write-Ok "Copied exe + launcher + config.json"
 # ---------------------------------------------------------------------------
 
 Write-Step "[4/7] Copying pak"
-if (Test-Path $PAK_SRC) {
-    Copy-Item $PAK_SRC "$DIST\mod\OSPlus.pak" -Force
-    Write-Ok "Copied OSPlus.pak"
-} else {
-    Write-Fail "OSPlus.pak not found at:"
-    Write-Host "         $PAK_NEW" -ForegroundColor Red
-    if (Test-Path $PAK_LEGACY) {
-        Write-Host ""                                                                              -ForegroundColor Yellow
-        Write-Host "       Found legacy OmegaStrikersMod.pak instead. You renamed the BP folder"   -ForegroundColor Yellow
-        Write-Host "       in the UE Editor but haven't re-cooked + re-packaged yet."              -ForegroundColor Yellow
-        Write-Host ""                                                                              -ForegroundColor Yellow
-        Write-Host "       Fix:"                                                                   -ForegroundColor Yellow
-        Write-Host "         1. UE Editor: File -> Cook Content for Windows"                       -ForegroundColor Yellow
-        Write-Host "         2. .\ue-assets\package_logicmod.ps1"                                  -ForegroundColor Yellow
-        Write-Host "         3. .\build_dist.ps1   (this script)"                                  -ForegroundColor Yellow
-    } else {
-        Write-Host "       Cook the UE project and run .\ue-assets\package_logicmod.ps1 first."    -ForegroundColor Yellow
-    }
-    throw "Missing OSPlus.pak -- refusing to build a broken dist."
-}
+Copy-Item -LiteralPath $PAK_SRC -Destination "$DIST\mod\OSPlus.pak" -Force
+Write-Ok "Copied packaged OSPlus.pak"
 
 # ---------------------------------------------------------------------------
 # 5. Copy bundled UE4SS (flat layout — DLLs + Mods folder)
@@ -300,6 +331,10 @@ Copy-Item "$ROOT\dist\update.ps1" "$DIST\" -Force
 Copy-Item "$ROOT\dist\update.sh"  "$DIST\" -Force
 Copy-Item "$ROOT\dist\README.txt"  "$DIST\" -Force
 Copy-Item $VERSION_SRC "$DIST\version.json" -Force
+if ($includePractice) {
+    Copy-Item -LiteralPath "$ROOT/dist/practice.ps1","$ROOT/dist/practice.py" -Destination $DIST
+    Write-ReleasePracticePayload -Plan $practice -Destination $DIST
+}
 Convert-FileToLf "$DIST\install.sh"
 Convert-FileToLf "$DIST\uninstall.sh"
 Convert-FileToLf "$DIST\update.sh"
@@ -310,6 +345,7 @@ Write-Ok "Copied installers + updater + README.txt + version.json"
 # ---------------------------------------------------------------------------
 
 Write-Step "[7/7] Zipping dist"
+if ($OutputDirectory -and (Test-Path -LiteralPath $ZIP_OUT)) { throw 'Unexpected candidate archive already present.' }
 New-DistributionZip -SourceDir $DIST -OutputZip $ZIP_OUT
 $zipSize = [math]::Round((Get-Item $ZIP_OUT).Length / 1MB, 2)
 Write-Ok "Created $ZIP_OUT ($zipSize MB)"

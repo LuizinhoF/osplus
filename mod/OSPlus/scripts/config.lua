@@ -94,9 +94,9 @@ M.LOCALIZATION_FILES = {
     "localization\\screens\\emote_loadout.json",
     "localization\\screens\\update_notification.json",
 }
-M.INBOX_POLL_INTERVAL = 10  -- ~300ms at 30ms/tick, plenty fast for chat
--- Sidecar shutdown: Lua touches HEARTBEAT_FILE every HEARTBEAT_INTERVAL ticks.
+M.INBOX_POLL_INTERVAL = 10  -- game-thread ticks; at least ~300ms, longer during stalls
+-- File-only background timer; independent of game-thread ticks and loading.
 -- Sidecar exits if heartbeat hasn't been touched in HEARTBEAT_TIMEOUT_MS (see sidecar/index.js).
-M.HEARTBEAT_INTERVAL = 150  -- ticks (~5s at 30ms/tick)
+M.HEARTBEAT_INTERVAL_MS = 5000
 
 return M

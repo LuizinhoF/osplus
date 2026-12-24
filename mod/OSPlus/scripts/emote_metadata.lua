@@ -4,7 +4,6 @@
 -- file only enriches display records with optional description, tags, source,
 -- and an override visual asset path.
 
-local cfg = require("config")
 local json = require("json")
 local i18n = require("localization")
 local log = require("log")
@@ -14,6 +13,7 @@ local M = {}
 local PREFIX = "[EmoteMetadata]"
 
 local loaded = false
+local pendingById = {}
 local catalogById = {}
 local configuredFilterChips = {}
 local loadedPath = nil
@@ -21,14 +21,6 @@ local loadedPath = nil
 local function trim(s)
     if type(s) ~= "string" then return "" end
     return (s:gsub("^%s+", ""):gsub("%s+$", ""))
-end
-
-local function readAll(path)
-    local f = io.open(path, "r")
-    if not f then return nil end
-    local body = f:read("*a")
-    f:close()
-    return body
 end
 
 local function normalizeTags(tags)
@@ -107,46 +99,27 @@ end
 
 local function loadCatalog()
     if loaded then return end
+    local decoded, path = i18n.takeEmoteCatalog()
     loaded = true
-
-    local candidates = cfg.DATA_DIR_CANDIDATES or {}
-    for _, dir in ipairs(candidates) do
-        local path = dir .. "\\" .. cfg.EMOTE_CATALOG_FILE
-        local body = readAll(path)
-        if body then
-            local decoded = json.decode(body)
-            if type(decoded) ~= "table" then
-                error(PREFIX .. " invalid JSON at " .. path)
-            end
-            i18n.configureFromCatalog(decoded, path)
-
-            local entries = decoded.emotes or decoded.entries or decoded
-            if type(entries) ~= "table" then
-                error(PREFIX .. " no emotes array at " .. path)
-            end
-
-            local count = 0
-            for _, raw in ipairs(entries) do
-                local entry = normalizeEntry(raw)
-                if entry then
-                    catalogById[entry.id] = entry
-                    count = count + 1
-                end
-            end
-
-            configuredFilterChips = {}
-            for _, raw in ipairs(decoded.filter_chips or decoded.filterChips or {}) do
-                local chip = normalizeFilterChip(raw)
-                if chip then configuredFilterChips[#configuredFilterChips + 1] = chip end
-            end
-
-            loadedPath = path
-            log.log(string.format("%s loaded %d entries from %s", PREFIX, count, path))
-            return
-        end
+    if not decoded then
+        log.log(PREFIX .. " no catalog metadata available, using native emote names and icons")
+        return
     end
 
-    error(PREFIX .. " catalog.json not found in configured data directories")
+    -- Index once. Sorting tags, encoding JSON and normalizing paths can wait
+    -- for each owned emote, spread over the same frames as its tile.
+    local entries = decoded.emotes or decoded.entries or decoded
+    for _, raw in ipairs(type(entries) == "table" and entries or {}) do
+        if type(raw) == "table" then
+            local id = trim(raw.id or raw.Id)
+            if id ~= "" then pendingById[id] = raw end
+        end
+    end
+    for _, raw in ipairs(decoded.filter_chips or decoded.filterChips or {}) do
+        local chip = normalizeFilterChip(raw)
+        if chip then configuredFilterChips[#configuredFilterChips + 1] = chip end
+    end
+    loadedPath = path
 end
 
 local function labelFromKey(key)
@@ -210,15 +183,18 @@ end
 function M.get(id)
     loadCatalog()
     if type(id) ~= "string" then return nil end
+    if pendingById[id] then
+        catalogById[id] = normalizeEntry(pendingById[id])
+        pendingById[id] = nil
+    end
     return catalogById[id]
 end
 
 function M.mergeNative(base)
-    loadCatalog()
     base = base or {}
 
     local id = base.id or ""
-    local meta = catalogById[id] or {}
+    local meta = M.get(id) or {}
     local tags = meta.tags or {}
     local source = meta.source or "native"
     local name = source == "native"

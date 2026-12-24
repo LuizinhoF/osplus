@@ -1,7 +1,7 @@
 /**
  * REST API dispatcher for the OSPlus relay.
  * -----------------------------------------
- * Owns the profile+auth SQLite database (`osplus.sqlite3`) and routes
+ * Owns the profile, auth and setup SQLite database (`osplus.sqlite3`) and routes
  * `/api/*` requests on the relay's existing `http.Server`. Exposes:
  *
  *   handleHttp(req, res) -> boolean
@@ -14,14 +14,8 @@
  *   Reaching past this module for ad-hoc reads is grounds for a follow-up
  *   refactor.
  *
- * Body cap: 8 KB. The biggest legitimate body is a profile upsert with
- * every cosmetic field at its max; that fits in <2 KB. 8 KB leaves headroom
- * without becoming a denial-of-service amplifier.
- *
- * NOTE: Per-IP rate-limiting for /api routes is the relay's responsibility,
- * not this module's — `server/index.js` already runs Caddy in front. If
- * burst-from-internet abuse becomes real, add a small in-memory IP-bucket
- * here (the WS path's `connsPerIp` is the model).
+ * Profile and auth body cap: 8 KB. Setup snapshots have their own rate,
+ * wire size, structure and storage limits in `./setups`.
  */
 
 const fs = require("fs");
@@ -31,10 +25,11 @@ const Database = require("better-sqlite3");
 const { applySchema } = require("./profile/schema");
 const { createAuthMiddleware } = require("./middleware/auth");
 const { createProfileRoutes, PID_RE } = require("./profile");
+const { createSetupRoutes } = require("./setups");
 
 const MAX_BODY_BYTES = 8 * 1024;
 
-function readBody(req, maxBytes) {
+function readBody(req, maxBytes, strictUtf8 = false) {
   return new Promise((resolve, reject) => {
     let bytes = 0;
     const chunks = [];
@@ -45,14 +40,18 @@ function readBody(req, maxBytes) {
       if (bytes > maxBytes) {
         aborted = true;
         reject(Object.assign(new Error("payload too large"), { tooLarge: true }));
-        try { req.destroy(); } catch { /* swallow */ }
+        // Drain without buffering so the caller can still send HTTP 413.
+        chunks.length = 0;
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
       if (aborted) return;
-      resolve(Buffer.concat(chunks).toString("utf8"));
+      const bytes = Buffer.concat(chunks);
+      if (!strictUtf8) return resolve(bytes.toString("utf8"));
+      try { resolve(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+      catch (err) { reject(err); }
     });
     req.on("error", (err) => {
       if (aborted) return;
@@ -71,7 +70,7 @@ function writeJson(res, status, body) {
   res.end(payload);
 }
 
-function createApi({ dataDir, log }) {
+function createApi({ dataDir, log, trustProxy = false }) {
   fs.mkdirSync(dataDir, { recursive: true });
   const dbPath = path.join(dataDir, "osplus.sqlite3");
   const db = new Database(dbPath);
@@ -81,9 +80,11 @@ function createApi({ dataDir, log }) {
 
   const auth = createAuthMiddleware({ db, log });
   const routes = createProfileRoutes({ db, log, auth });
+  const handleSetup = createSetupRoutes({ db, auth, readBody, writeJson, trustProxy });
 
   log(`[API] DB: ${dbPath}`);
   log(`[API] Mounted: POST /api/auth/pair, PUT|GET /api/profiles/{pid}`);
+  log(`[API] Mounted: POST /api/setups/{pid}, GET /api/setups/{code}`);
 
   // Returns true if this dispatcher handled the request (already responded
   // to res), false if the URL isn't /api/*.
@@ -93,6 +94,16 @@ function createApi({ dataDir, log }) {
     catch { return false; }
 
     if (!url.pathname.startsWith("/api/")) return false;
+    if (url.pathname.startsWith("/api/setups/")) {
+      try {
+        await handleSetup(req, res, url.pathname.slice("/api/setups/".length));
+      } catch {
+        // Keep codes and uploaded bytes out of logs, including DB exceptions.
+        log("[API] [ERR] setup request failed");
+        writeJson(res, 503, { error: "unavailable" });
+      }
+      return true;
+    }
 
     // Inside /api/*, every unmatched route returns 404 JSON instead of
     // falling through. The chat relay's /api/* namespace is exclusively
@@ -103,8 +114,9 @@ function createApi({ dataDir, log }) {
         let body;
         try { body = await readBody(req, MAX_BODY_BYTES); }
         catch (err) {
-          if (err.tooLarge) return writeJson(res, 413, { error: "payload too large" });
-          throw err;
+          if (!err.tooLarge) throw err;
+          writeJson(res, 413, { error: "payload too large" });
+          return true;
         }
         await routes.handlePair(req, res, body);
         return true;
@@ -123,8 +135,9 @@ function createApi({ dataDir, log }) {
           let body;
           try { body = await readBody(req, MAX_BODY_BYTES); }
           catch (err) {
-            if (err.tooLarge) return writeJson(res, 413, { error: "payload too large" });
-            throw err;
+            if (!err.tooLarge) throw err;
+            writeJson(res, 413, { error: "payload too large" });
+            return true;
           }
           await routes.handlePut(req, res, body, pid);
           return true;

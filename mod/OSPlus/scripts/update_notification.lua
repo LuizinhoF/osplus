@@ -493,9 +493,9 @@ local function refreshLocalizedText(locale)
 end
 
 local function queuePresentationAttempt()
-    -- IPC is polled by LoopAsync, so a release fact may arrive off the game
-    -- thread. Queue one bounded presentation attempt only after the router
-    -- reports the Home Hub in its native Showing state.
+    -- Defer one bounded presentation attempt after the router reports the
+    -- Home Hub in its native Showing state. Keep the lifecycle check even
+    -- when the release fact arrives through game-thread inbox polling.
     if M.presentationQueued or not M.pendingUpdate or not M.homeHubActive then return end
 
     M.presentationQueued = true

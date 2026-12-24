@@ -3,6 +3,8 @@ param(
     [string]$Repo = "LuizinhoF/osplus",
     [string]$ManifestPath = "$PSScriptRoot\..\..\dist\version.json",
     [switch]$SkipBuild,
+    [string]$ArchivePath,
+    [ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ArchiveSha256,
     [switch]$Draft,
     [switch]$Prerelease,
     [switch]$AllowNonMain,
@@ -26,6 +28,20 @@ if (-not $version) {
 
 if (-not $assetName) {
     throw "dist/version.json is missing release_asset."
+}
+
+if ($PSBoundParameters.ContainsKey("ArchivePath") -or $PSBoundParameters.ContainsKey("ArchiveSha256")) {
+    if (-not ($SkipBuild -and $ArchivePath -and $ArchiveSha256)) {
+        throw "Use -SkipBuild, -ArchivePath and -ArchiveSha256 together for a verified candidate."
+    }
+    $file = Get-Item -LiteralPath $ArchivePath
+    if ($file.PSProvider.Name -ne "FileSystem" -or $file.PSIsContainer -or $file.Name -cne $assetName) {
+        throw "Expected a file named $assetName."
+    }
+    $zipPath = $file.FullName
+    if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $ArchiveSha256) {
+        throw "Release archive differs from the reviewed candidate."
+    }
 }
 
 $releaseBody = @"
@@ -89,6 +105,16 @@ if (-not (Test-Path $zipPath)) {
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
 try {
+    if ([version]$version -ge [version]'0.5.0') {
+        foreach ($name in 'install.bat','install.sh','practice.ps1','practice.py','practice/SHA256SUMS',
+                          'practice/bundle-manifest.json','practice/mod/Scripts/main.lua',
+                          'practice/mod/native/party_practice_transport.exe','mod/sidecar/OSPlus.exe',
+                          'mod/OSPlus.pak','practice/pak/OSPlusPracticeUI.pak') {
+            if (-not $archive.GetEntry($name) -or $archive.GetEntry($name).Length -eq 0) {
+                throw "Incomplete release archive. Missing or empty $name."
+            }
+        }
+    }
     $versionEntry = $archive.GetEntry("version.json")
     if (-not $versionEntry) {
         throw "Release zip is missing version.json at its root."
@@ -101,6 +127,9 @@ try {
         $reader.Dispose()
     }
 
+    if ($archivedManifest.release_asset -cne $assetName -or $archivedManifest.channel -cne $manifest.channel) {
+        throw "Release asset or channel does not match the manifest."
+    }
     $archivedVersion = [string]$archivedManifest.version
     if ($archivedVersion -ne $version) {
         throw "Release zip version '$archivedVersion' does not match manifest/tag version '$version'."

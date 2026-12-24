@@ -14,14 +14,10 @@
     recursively call SetActivePanel with the OSPlus instance. Recursion guard
     prevents infinite re-entry on the inner call.
 
-    Data path (Path 2 — locked 2026-05-17):
-      Lua extracts display primitives (FString name, UTexture2D icon, FName id)
-      from entitlement DataAssets via catalog.lua helpers and pushes them into
-      the cooked widget. BP renders the primitives directly — no FOdyUI*Binding
-      reflection on the BP side, no Prometheus/OdyUI module dependency in the
-      dev project. The cooked widget exposes a FOSPlusEmoteDisplay BP struct
-      with { Id: Name, Name: String, Icon: Texture2D } fields; Lua marshals
-      Lua array-tables of Lua tables into TArray<FOSPlusEmoteDisplay> params.
+    Data path:
+      Lua pushes scalar IDs, text and icon paths from catalog.lua into the
+      cooked widget. Equipped slots appear immediately. Owned tiles and
+      filter chips follow in bounded slices while this sub-tab is active.
 
     References:
       docs/features/emote-loadout-ui-improvement.md (Design section)
@@ -35,6 +31,7 @@ local M = {}
 local log = require("log")
 local catalog = require("catalog")
 local i18n = require("localization")
+local H = require("UEHelpers")
 
 local PREFIX = "[EmoteLoadout]"
 
@@ -65,7 +62,7 @@ local NATIVE_EMOTICONS_CLASS = "WBP_Panel_StrikerEmoticons_C"
 -- State
 -- ============================================================================
 
--- Constructed OSPlus widget instances, cached per-parent-panel-instance.
+-- Scalar widget identities keyed by parent. Re-resolve across engine ticks.
 local osplusInstancesByParent = {}
 
 -- Cached UClass for our cooked widget. Resolved once on first need.
@@ -90,6 +87,8 @@ local widgetEmoteByIdByKey = {}
 -- session — push once per widget instance, not on every sub-tab navigation.
 -- Cleared with the instance cache on rebuild.
 local widgetOwnedPushedByKey = {}
+local activeWidgetKey
+local gridJob, gridTimer
 
 -- Per-widget selected emote id, tracked so refresh-after-equip can preserve
 -- the footer inspection state instead of reverting to the localized empty copy.
@@ -108,6 +107,22 @@ local function isValidObj(o)
     local v = false
     pcall(function() v = o:IsValid() end)
     return v
+end
+
+local function widgetKey(widget)
+    local key = nil
+    pcall(function() key = widget:GetFullName() end)
+    return key
+end
+
+local function liveWidget(ref)
+    if not ref or not ref.path then return nil end
+    local widget = StaticFindObject(ref.path)
+    if not isValidObj(widget) or widget:GetAddress() ~= ref.address
+        or not StaticFindObject("/Script/Engine.KismetSystemLibrary:IsValid")(H.GetKismetSystemLibrary(), widget)
+        or widgetKey(widget) ~= ref.key then return nil end
+    local parent = widget:GetParent()
+    if isValidObj(parent) and parent:GetAddress() == ref.switcher then return widget end
 end
 
 -- ModActor references WBP_OSPlusEmoteLoadout as a hard class reference, so
@@ -131,53 +146,41 @@ local function getOSPlusWidgetClass()
     return nil
 end
 
--- Find the live CosmeticsPanelSwitcher via FindAllOf. WidgetTree:GetRootWidget()
--- returned nil from inside the SetActivePanel hook callback (UE4SS / live-tree
--- access flakiness). Prefer a switcher whose full name path starts with
--- "/Engine/Transient" (live instance) over the CDO template path.
-local function findSwitcher(parentPanel)
+-- The native Emoticons panel is already a child of this switcher. Avoid a
+-- global UObject scan, especially when more than one striker menu exists.
+local function findSwitcher(parentPanel, panel)
+    local ok, direct = pcall(function() return panel:GetParent() end)
+    if ok and isValidObj(direct) and (widgetKey(direct) or ""):match("[.:]CosmeticsPanelSwitcher$") then
+        return direct
+    end
+
+    -- Older builds may not expose GetParent during routing. Only accept a
+    -- live switcher belonging to this parent, never a template or stale menu.
+    local path = parentPanel:GetFullName():match("^%S+ (.+)$")
+    if not path then return nil end
     local switchers = nil
     pcall(function() switchers = FindAllOf("WidgetSwitcher") end)
     if not switchers then return nil end
-
-    local count = 0
-    pcall(function() count = #switchers end)
-    if count == 0 then return nil end
-
-    local fallback = nil
-    for i = 1, count do
-        local s = switchers[i]
-        if s then
-            local fn = nil
-            pcall(function() fn = s:GetFullName() end)
-            if fn then
-                local leaf = fn:match("([^%.:]+)$")
-                if leaf == "CosmeticsPanelSwitcher" then
-                    local valid = false
-                    pcall(function() valid = s:IsValid() end)
-                    if valid then
-                        if fn:find("/Engine/Transient", 1, true) then
-                            return s
-                        end
-                        if not fallback then fallback = s end
-                    end
-                end
-            end
+    for _, s in ipairs(switchers) do
+        local name = isValidObj(s) and widgetKey(s)
+        if name and name:match("[.:]CosmeticsPanelSwitcher$")
+            and (name:find(path .. ".", 1, true) or name:find(path .. ":", 1, true)) then
+            return s
         end
     end
-    return fallback
 end
 
-local function getOrConstructInstance(parentPanel)
+local function getOrConstructInstance(parentPanel, panel)
     local key = nil
     pcall(function() key = parentPanel:GetFullName() end)
     if not key then return nil end
 
     local cached = osplusInstancesByParent[key]
     if cached then
-        local valid = false
-        pcall(function() valid = cached:IsValid() end)
-        if valid then return cached end
+        local widget = liveWidget(cached)
+        if widget and cached.owner == parentPanel:GetAddress() then return widget, cached end
+        widgetCharacterByKey[cached.key], widgetEmoteByIdByKey[cached.key] = nil, nil
+        widgetSelectedEmoteIdByKey[cached.key], widgetOwnedPushedByKey[cached.key] = nil, nil
         osplusInstancesByParent[key] = nil
     end
 
@@ -187,7 +190,7 @@ local function getOrConstructInstance(parentPanel)
         return nil
     end
 
-    local switcher = findSwitcher(parentPanel)
+    local switcher = findSwitcher(parentPanel, panel)
     if not switcher then
         log.log(PREFIX .. " CosmeticsPanelSwitcher not found in parent")
         return nil
@@ -220,28 +223,18 @@ local function getOrConstructInstance(parentPanel)
         return nil
     end
 
-    osplusInstancesByParent[key] = instance
+    local name = widgetKey(instance)
+    if not name then return nil end
+    local ref = {key=name, path=name:match("^%S+ (.+)$"), address=instance:GetAddress(),
+        switcher=switcher:GetAddress(), owner=parentPanel:GetAddress()}
+    osplusInstancesByParent[key] = ref
     log.log(PREFIX .. " OSPlus widget constructed and added to CosmeticsPanelSwitcher")
-    return instance
+    return instance, ref
 end
 
 -- ============================================================================
 -- Data push
 -- ============================================================================
-
--- v1 widget BP interface (per docs/features/emote-loadout-ui-improvement.md):
---   OSPlus_SetStrikerContext(StrikerName: String, StrikerIcon: Texture2D,
---                            EquippedSlots: TArray<FOSPlusEmoteDisplay>)
---   OSPlus_SetOwnedEmotes(OwnedEmotes: TArray<FOSPlusEmoteDisplay>)
---   OSPlus_OnEmoteEquipRequested(EmoteId: Name, SlotIndex: int32) [widget -> Lua]
--- FOSPlusEmoteDisplay { Id: Name, Name: String, Icon: Texture2D } defined in
--- the dev project. Lua marshals Lua arrays of Lua tables to TArray<struct>.
-
-local function widgetKey(widget)
-    local key = nil
-    pcall(function() key = widget:GetFullName() end)
-    return key
-end
 
 local function applyLocalizedText(widget, strikerName)
     if not isValidObj(widget) then return end
@@ -298,32 +291,7 @@ local function addOwnedEmote(widget, d)
     )
 end
 
-local function pushFilterChips(widget, displays)
-    local chips = catalog.getEmoteFilterChips(displays)
-    log.log(string.format("%s pushing filter chips (%d)", PREFIX, #chips))
-    widget:OSPlus_BeginFilterChips()
-    local chipLabels = {}
-    for _, chip in ipairs(chips) do
-        chipLabels[#chipLabels + 1] = chip.Label or ""
-        widget:OSPlus_AddFilterChip(chip.Key or "", chip.Label or "")
-    end
-    log.log(string.format("%s filter chip labels: %s", PREFIX, table.concat(chipLabels, ", ")))
-    local ok, count = pcall(function()
-        local row = widget.OSPlusTagFilterRow
-        if row and row.GetChildrenCount then
-            return row:GetChildrenCount()
-        end
-        return -1
-    end)
-    if ok then
-        log.log(string.format("%s filter chip row child count after push: %s", PREFIX, tostring(count)))
-    else
-        log.log(string.format("%s filter chip row child count probe failed: %s", PREFIX, tostring(count)))
-    end
-end
-
 local iconClassLogged = false
-local equippedDiagLogged = false
 local function pushStrikerContext(widget, character, reactions)
     if not character then
         log.log(PREFIX .. " pushStrikerContext skipped: missing character")
@@ -367,14 +335,19 @@ local function pushStrikerContext(widget, character, reactions)
     -- Clear + repopulate the equipped row.
     pcall(function() widget:OSPlus_BeginEquippedRow() end)
 
-    local equippedDisplays = catalog.getEquippedEmoteDisplays(reactions)
+    local equippedDisplays, equipped = catalog.getEquippedEmoteDisplays(reactions)
+    local key = widgetKey(widget)
+    if key then
+        local byId = widgetEmoteByIdByKey[key] or {}
+        for id, emote in pairs(equipped) do byId[id] = emote end
+        widgetEmoteByIdByKey[key] = byId
+    end
     local equippedPushed = 0
     for i, d in ipairs(equippedDisplays) do
         addEquippedSlot(widget, i, d)
         equippedPushed = equippedPushed + 1
     end
 
-    local key = widgetKey(widget)
     local selectedEmoteId = key and widgetSelectedEmoteIdByKey[key] or nil
     if key then
         local previousCharacter = widgetCharacterByKey[key]
@@ -394,56 +367,135 @@ local function pushStrikerContext(widget, character, reactions)
     return true
 end
 
-local function pushOwnedEmotesOnce(widget)
-    local key = widgetKey(widget)
-    if not key then return end
-    if widgetOwnedPushedByKey[key] then return end
+-- Creating a tile can synchronously resolve its icon inside BP. Limit the
+-- work between paints, even on a cold cache. One BP call is indivisible.
+local MAX_PER_FRAME, FRAME_BUDGET = 10, 0.0015
 
-    -- Drip-feed: scalar-only per-element BP calls (same TArray-marshaling
-    -- cliff as pushStrikerContext). One Begin call to clear the grid, then
-    -- one Add call per emote. BP owns the resulting tile container.
-    -- EmoteId is FName; see FName(...) note in pushStrikerContext.
-    local displays, byId = catalog.getOwnedEmoteDisplays()
-    if #displays == 0 then
-        log.log(PREFIX .. " pushOwnedEmotesOnce: no owned emotes")
-        return
-    end
-
-    pushFilterChips(widget, displays)
-    widget:OSPlus_BeginOwnedGrid()
-
-    local pushed = 0
-    for _, d in ipairs(displays) do
-        addOwnedEmote(widget, d)
-        pushed = pushed + 1
-    end
-
-    widgetOwnedPushedByKey[key] = true
-    widgetEmoteByIdByKey[key] = byId
-    log.log(string.format("%s OSPlus_AddOwnedEmote drip-feed complete (%d/%d)",
-        PREFIX, pushed, #displays))
+local function stopGrid()
+    if gridJob and gridTimer then PauseDelayedAction(gridTimer) end
+    gridJob = nil
 end
 
-local function refreshOwnedEmotes(widget)
-    local key = widgetKey(widget)
-    if not key then return end
+local function leaveEmotes()
+    activeWidgetKey = nil
+    stopGrid()
+end
 
-    widgetOwnedPushedByKey[key] = nil
-    pushOwnedEmotesOnce(widget)
+local function hasFilter(widget)
+    local filter = widget.ActiveFilterKey
+    if filter and type(filter) ~= "string" then filter = filter:ToString() end
+    if filter and filter ~= "" then return true end
+    return widget.SearchBox:GetText():ToString() ~= ""
+end
 
-    -- Locale changes rebuild display records so names/search/tag labels update.
-    -- Re-apply the BP-owned filter/search pass so the refreshed widgets respect
-    -- the current UI state instead of briefly showing all.
-    pcall(function() widget:RefreshOwnedFilter() end)
+local function fillGrid(job, widget)
+    local start = os.clock()
+    local added = false
+    if not job.chips then
+        -- The native TArray may move. Never retain a TArray or a widget
+        -- pointer in a delayed callback.
+        local owned = catalog.getOwnedEmoticons()
+        local count = owned and owned:GetArrayNum() or 0
+        if count == 0 then return stopGrid() end
+        if count ~= job.count then
+            if job.count then
+                if job.restarted then return stopGrid() end
+                job.restarted = true
+            end
+            job.count, job.next, job.displays = count, 1, {}
+            widget:OSPlus_BeginOwnedGrid()
+            widget:OSPlus_BeginFilterChips()
+        end
+        local byId = widgetEmoteByIdByKey[job.key]
+        for i = job.next, math.min(count, job.next + MAX_PER_FRAME - 1) do
+            local emote = owned[i]
+            local d = catalog.getEmoteTile(emote)
+            if d then
+                if d.Id ~= "" then byId[d.Id] = emote end
+                job.displays[#job.displays + 1] = d
+                addOwnedEmote(widget, d)
+                added = true
+            end
+            job.next = i + 1
+            if gridJob ~= job or os.clock() - start >= FRAME_BUDGET then break end
+        end
+        -- BP still owns search/chip state. Re-apply it only for new tiles
+        -- while filtered, avoiding a full filter pass on every normal batch.
+        if gridJob ~= job then return end
+        if added then
+            local ok, filtered = pcall(hasFilter, widget)
+            if (ok and filtered) or (not ok and job.next > count) then widget:RefreshOwnedFilter() end
+        end
+        if job.next > count then
+            job.chips = catalog.getEmoteFilterChips(job.displays)
+            job.next = 1
+        end
+    else
+        for i = job.next, math.min(#job.chips, job.next + MAX_PER_FRAME - 1) do
+            local chip = job.chips[i]
+            widget:OSPlus_AddFilterChip(chip.Key or "", chip.Label or "")
+            job.next = i + 1
+            if gridJob ~= job or os.clock() - start >= FRAME_BUDGET then break end
+        end
+        if gridJob == job and job.next > #job.chips then
+            widgetOwnedPushedByKey[job.key] = true
+            stopGrid()
+        end
+    end
+    job.slices = job.slices + 1
+    job.slowest = math.max(job.slowest, os.clock() - start)
+    if widgetOwnedPushedByKey[job.key] then
+        log.log(string.format("%s owned=%d chips=%d slices=%d max_work_ms=%.2f",
+            PREFIX, #job.displays, #job.chips, job.slices, job.slowest * 1000))
+    end
+end
+
+local function onGridFrame()
+    local job = gridJob
+    if not job then return end
+    local ok, err = pcall(function()
+        local widget = liveWidget(job.ref)
+        if not widget then return leaveEmotes() end
+        fillGrid(job, widget)
+    end)
+    if not ok then
+        stopGrid()
+        log.log(PREFIX .. " owned emotes interrupted: " .. tostring(err))
+    end
+end
+
+local function pushOwnedEmotesOnce(widget, ref)
+    local key = ref.key
+    if gridJob and gridJob.ref == ref then return end
+    stopGrid()
+    activeWidgetKey = key
+    if widgetOwnedPushedByKey[key] then return end
+    widgetEmoteByIdByKey[key] = widgetEmoteByIdByKey[key] or {}
+    local job = {key=key, ref=ref, slices=0, slowest=0}
+    gridJob = job
+    -- Make the first tiles immediately usable. Unsupported engine builds
+    -- keep the synchronous path rather than getting stuck with a partial grid.
+    local ok, err = pcall(function()
+        fillGrid(job, widget)
+        if gridJob == job and gridTimer and ref.path and UnpauseDelayedAction(gridTimer) then return end
+        while gridJob == job do fillGrid(job, widget) end
+    end)
+    if not ok then
+        stopGrid()
+        log.log(PREFIX .. " owned emotes unavailable: " .. tostring(err))
+    end
 end
 
 local function refreshLocalizedWidgets(locale)
     log.log(string.format("%s refreshing localized widget text (locale=%s)", PREFIX, tostring(locale)))
 
-    for _, widget in pairs(osplusInstancesByParent) do
-        if isValidObj(widget) then
-            local key = widgetKey(widget)
-            local character = key and widgetCharacterByKey[key] or nil
+    stopGrid()
+    widgetOwnedPushedByKey = {}
+    for _, ref in pairs(osplusInstancesByParent) do
+        local key = ref.key
+        local widget = key == activeWidgetKey and liveWidget(ref)
+        if widget then
+            local character = widgetCharacterByKey[key]
             if isValidObj(character) then
                 local reactions = catalog.getReactionsForCharacter(character)
                 pushStrikerContext(widget, character, reactions)
@@ -451,7 +503,10 @@ local function refreshLocalizedWidgets(locale)
                 applyLocalizedText(widget, "")
             end
 
-            refreshOwnedEmotes(widget)
+            pushOwnedEmotesOnce(widget, ref)
+        else
+            -- Hidden tabs receive the fresh header/equipped row on reopen.
+            widgetCharacterByKey[key] = nil
         end
     end
 end
@@ -473,7 +528,7 @@ local function onSetActivePanelFire(...)
 
     local cls = nil
     pcall(function() cls = self_:GetClass():GetFName():ToString() end)
-    if cls ~= PARENT_PANEL_CLASS then return end
+    if cls ~= PARENT_PANEL_CLASS and cls ~= "WBP_Menu_Striker_C" then return end
 
     local PanelParam = select(2, ...)
     local panel = nil
@@ -482,9 +537,16 @@ local function onSetActivePanelFire(...)
 
     local panelCls = nil
     pcall(function() panelCls = panel:GetClass():GetFName():ToString() end)
-    if panelCls ~= NATIVE_EMOTICONS_CLASS then return end
+    if cls == "WBP_Menu_Striker_C" then
+        if panelCls ~= PARENT_PANEL_CLASS then leaveEmotes() end
+        return
+    end
+    if panelCls ~= NATIVE_EMOTICONS_CLASS then
+        if panelCls ~= OSPLUS_WIDGET_CLASS_SHORT then leaveEmotes() end
+        return
+    end
 
-    local osplusWidget = getOrConstructInstance(self_)
+    local osplusWidget, ref = getOrConstructInstance(self_, panel)
     if not osplusWidget then
         log.log(PREFIX .. " redirect SKIPPED: could not get OSPlus widget")
         return
@@ -503,13 +565,14 @@ local function onSetActivePanelFire(...)
         local reactions = character and catalog.getReactionsForCharacter(character) or nil
         pushStrikerContext(osplusWidget, character, reactions)
     end
-    pushOwnedEmotesOnce(osplusWidget)
+    pushOwnedEmotesOnce(osplusWidget, ref)
 
     log.log(PREFIX .. " redirecting native Emoticons → OSPlus widget")
     inRedirect = true
     local ok, err = pcall(function() self_:SetActivePanel(osplusWidget) end)
     inRedirect = false
     if not ok then
+        leaveEmotes()
         log.log(string.format("%s redirect FAILED: %s", PREFIX, tostring(err)))
     end
 end
@@ -550,8 +613,10 @@ local function onSetUIDataFire(...)
     pcall(function() parentKey = self_:GetFullName() end)
     if not parentKey then return end
 
-    local widget = osplusInstancesByParent[parentKey]
-    if not isValidObj(widget) then return end
+    local ref = osplusInstancesByParent[parentKey]
+    if not ref or ref.owner ~= self_:GetAddress() then return end
+    local widget = liveWidget(ref)
+    if not widget then return end
 
     local reactions = catalog.getReactionsForCharacter(newCharacter)
     pushStrikerContext(widget, newCharacter, reactions)
@@ -708,6 +773,35 @@ end
 function M.init()
     i18n.onLocaleChanged(refreshLocalizedWidgets)
     i18n.init()
+
+    -- Register once at startup. UE4SS shares its hook stack and iterates
+    -- the action list during callbacks. Never enqueue from inside a slice.
+    if LoopInGameThreadAfterFrames and PauseDelayedAction and UnpauseDelayedAction then
+        local ok, timer = pcall(LoopInGameThreadAfterFrames, 1, onGridFrame)
+        if ok and PauseDelayedAction(timer) then
+            gridTimer = timer
+        elseif ok then
+            pcall(CancelDelayedAction, timer)
+        end
+    end
+    if not gridTimer then log.log(PREFIX .. " frame scheduler unavailable, using synchronous grid") end
+
+    -- Chat owns the global OnNavigatedAway event. Observe the native router
+    -- instead so closing Customize also stops an unfinished grid.
+    pcall(RegisterHook, "/Script/OdyUI.OdyUIRouter:OnMenuDisplayStateChanged", function() end,
+        function(_, menu, _, state)
+            if not activeWidgetKey then return end
+            local ok, closed = pcall(function()
+                return state:get() == 0 and widgetKey(menu:get()):match("^WBP_Menu_Striker_C ")
+            end)
+            if ok and closed then leaveEmotes() end
+        end)
+    RegisterLoadMapPostHook(function()
+        leaveEmotes()
+        osplusInstancesByParent, widgetCharacterByKey, widgetEmoteByIdByKey = {}, {}, {}
+        widgetOwnedPushedByKey, widgetSelectedEmoteIdByKey = {}, {}
+        cachedOSPlusClass = nil
+    end)
 
     local ok1, err1 = pcall(RegisterCustomEvent, "SetActivePanel", onSetActivePanelFire)
     if ok1 then

@@ -7,7 +7,6 @@ local M = {}
 
 M.inboxOffset = 0
 M.tickCounter = 0
-M.heartbeatCounter = 0
 -- DISABLED: ping callbacks
 -- M.spawnRemotePing = nil
 M.onChatReceived     = nil  -- set by main.lua to chat.addMessage
@@ -252,7 +251,7 @@ function M.truncateInbox()
 end
 
 -- ---------------------------------------------------------------------------
--- Tick polling (called from animation loop)
+-- Game-thread inbox polling and the separate file-only heartbeat
 -- ---------------------------------------------------------------------------
 
 -- Write a fresh timestamp so the sidecar knows the game is still alive.
@@ -271,12 +270,6 @@ function M.poll()
     if M.tickCounter >= cfg.INBOX_POLL_INTERVAL then
         M.tickCounter = 0
         pcall(M.readInbox)
-    end
-
-    M.heartbeatCounter = M.heartbeatCounter + 1
-    if M.heartbeatCounter >= cfg.HEARTBEAT_INTERVAL then
-        M.heartbeatCounter = 0
-        pcall(M.writeHeartbeat)
     end
 end
 

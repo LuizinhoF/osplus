@@ -38,6 +38,7 @@ const http = require("http");
 const https = require("https");
 const crypto = require("crypto");
 const { URL } = require("url");
+const { isUtf8 } = require("node:buffer");
 
 const TOKEN_FILE = path.join(process.env.LOCALAPPDATA || ".", "OSPlus", "token");
 const TOKEN_BYTES = 32;
@@ -58,30 +59,30 @@ function deriveHttpBase(wsOrHttpUrl) {
   return `${proto}//${u.host}`;
 }
 
-function ensureToken(log) {
-  fs.mkdirSync(path.dirname(TOKEN_FILE), { recursive: true });
+function ensureToken(log, tokenFile) {
+  fs.mkdirSync(path.dirname(tokenFile), { recursive: true });
   try {
-    const existing = fs.readFileSync(TOKEN_FILE, "utf8").trim();
+    const existing = fs.readFileSync(tokenFile, "utf8").trim();
     if (existing.length >= 16) {
-      log(`[PROFILE] Loaded existing token from ${TOKEN_FILE}`);
+      log(`[PROFILE] Loaded existing token from ${tokenFile}`);
       return existing;
     }
-    log(`[PROFILE] [!] Token file at ${TOKEN_FILE} is malformed (length ${existing.length}); regenerating`);
+    log(`[PROFILE] [!] Token file at ${tokenFile} is malformed (length ${existing.length}); regenerating`);
   } catch (err) {
     if (err.code !== "ENOENT") {
       log(`[PROFILE] [!] Token file read failed (${err.code || err.message}); regenerating`);
     }
   }
   const token = crypto.randomBytes(TOKEN_BYTES).toString("base64url");
-  fs.writeFileSync(TOKEN_FILE, token, { encoding: "utf8", mode: 0o600 });
-  log(`[PROFILE] Generated new token at ${TOKEN_FILE}`);
+  fs.writeFileSync(tokenFile, token, { encoding: "utf8", mode: 0o600 });
+  log(`[PROFILE] Generated new token at ${tokenFile}`);
   return token;
 }
 
 // Promise-returning JSON HTTP request. Rejects only on transport error;
 // HTTP 4xx/5xx resolve normally with `{status, body}` so callers can branch
 // per node-conventions.mdc (log + don't throw at the wire boundary).
-function jsonRequest({ baseUrl, method, pathName, headers = {}, body, log }) {
+function jsonRequest({ baseUrl, method, pathName, headers = {}, body, timeoutMs = REQUEST_TIMEOUT_MS }) {
   return new Promise((resolve, reject) => {
     const url = new URL(pathName, baseUrl);
     const lib = url.protocol === "https:" ? https : http;
@@ -93,17 +94,24 @@ function jsonRequest({ baseUrl, method, pathName, headers = {}, body, log }) {
     };
     const req = lib.request({
       protocol: url.protocol,
-      hostname: url.hostname,
+      hostname: url.hostname.replace(/^\[|\]$/g, ""),
       port: url.port || (url.protocol === "https:" ? 443 : 80),
       method,
       path: url.pathname + (url.search || ""),
       headers: reqHeaders,
-      timeout: REQUEST_TIMEOUT_MS,
     }, (res) => {
       const chunks = [];
-      res.on("data", (chunk) => chunks.push(chunk));
+      let size = 0;
+      res.on("data", (chunk) => {
+        size += chunk.length;
+        // A 512 KiB setup can double in size when JSON-escaped.
+        if (size > 2 * 512 * 1024 + 4096) res.destroy(new Error("response too large"));
+        else chunks.push(chunk);
+      });
       res.on("end", () => {
-        const raw = Buffer.concat(chunks).toString("utf8");
+        const bytes = Buffer.concat(chunks);
+        if (!isUtf8(bytes)) return reject(new Error("malformed response"));
+        const raw = bytes.toString("utf8");
         let parsed = null;
         if (raw.length > 0) {
           try { parsed = JSON.parse(raw); }
@@ -113,23 +121,27 @@ function jsonRequest({ baseUrl, method, pathName, headers = {}, body, log }) {
       });
       res.on("error", reject);
     });
-    req.on("timeout", () => {
-      req.destroy(new Error("request timed out after " + REQUEST_TIMEOUT_MS + "ms"));
-    });
+    // Bound the whole operation, including DNS and slowly streamed responses.
+    const deadline = setTimeout(() => {
+      const err = Object.assign(new Error("request timed out"), { code: "ETIMEDOUT" });
+      reject(err);
+      req.destroy(err);
+    }, timeoutMs);
+    req.on("close", () => clearTimeout(deadline));
     req.on("error", reject);
     if (bodyStr) req.write(bodyStr);
     req.end();
   });
 }
 
-function createProfileClient({ log, relayUrl }) {
+function createProfileClient({ log, relayUrl, tokenFile = TOKEN_FILE }) {
   const httpBase = deriveHttpBase(relayUrl);
-  const token = ensureToken(log);
-
-  // PIDs we've already successfully paired in this sidecar lifetime. Used
-  // as a hint only — we still let the server be the source of truth via
-  // the 401-then-pair flow. Cleared on successful re-pair.
-  const pairedPids = new Set();
+  const relay = new URL(httpBase);
+  const secure = relay.protocol === "https:" || ["127.0.0.1", "[::1]", "localhost"].includes(relay.hostname);
+  const token = ensureToken(log, tokenFile);
+  // Only an accepted PUT for the most recent profile may authorize a share.
+  let latest = null;
+  let activePid = null;
 
   // Single in-flight retry slot. Holds the most recent failed payload and
   // when it was queued; a fresh `profile_upsert` overwrites it.
@@ -137,6 +149,7 @@ function createProfileClient({ log, relayUrl }) {
   let retryTimer = null;
 
   function setPending(payload) {
+    if (payload !== latest) return;
     pending = { payload, queuedAt: Date.now() };
     if (!retryTimer) {
       retryTimer = setInterval(() => { void tryFlushPending(); }, RETRY_INTERVAL_MS);
@@ -198,8 +211,9 @@ function createProfileClient({ log, relayUrl }) {
       return { ok: false, status: 0, terminal: false };
     }
 
+    if (payload !== latest) return;
     if (putRes.status === 200) {
-      pairedPids.add(pid);
+      activePid = pid;
       log(`[PROFILE] PUT /api/profiles/${pid} -> 200 (displayName=${payload.displayName})`);
       if (fromRetry) clearPending();
       return { ok: true, status: 200, terminal: true };
@@ -209,7 +223,6 @@ function createProfileClient({ log, relayUrl }) {
       // Either we've never paired (cold start) OR the auth_tokens row was
       // deleted server-side (maintainer recovery). Try to pair and retry
       // PUT once.
-      pairedPids.delete(pid);
       let pairRes;
       try { pairRes = await pair(pid); }
       catch (err) {
@@ -218,8 +231,8 @@ function createProfileClient({ log, relayUrl }) {
         return { ok: false, status: 0, terminal: false };
       }
 
+      if (payload !== latest) return;
       if (pairRes.status === 201) {
-        pairedPids.add(pid);
         log(`[PROFILE] paired ${pid}, retrying PUT`);
         let retryRes;
         try { retryRes = await putProfile(payload); }
@@ -228,7 +241,9 @@ function createProfileClient({ log, relayUrl }) {
           if (!fromRetry) setPending(payload);
           return { ok: false, status: 0, terminal: false };
         }
+        if (payload !== latest) return;
         if (retryRes.status === 200) {
+          activePid = pid;
           log(`[PROFILE] PUT-after-pair -> 200 for ${pid}`);
           if (fromRetry) clearPending();
           return { ok: true, status: 200, terminal: true };
@@ -284,6 +299,13 @@ function createProfileClient({ log, relayUrl }) {
   // upsert flow. Per node-conventions: log and drop on bad input; never
   // throw out into the IPC dispatcher.
   async function handleProfileUpsert(rawMsg) {
+    latest = null;
+    activePid = null;
+    clearPending();
+    if (!secure) {
+      log("[PROFILE] Refusing credentials over plaintext outside loopback");
+      return;
+    }
     if (!rawMsg || typeof rawMsg !== "object") {
       log(`[PROFILE] [!] profile_upsert dropped: not an object`);
       return;
@@ -313,18 +335,36 @@ function createProfileClient({ log, relayUrl }) {
       masteryLevel:    optInt(rawMsg.masteryLevel),
     };
 
+    latest = payload;
     await sendUpsert(payload);
   }
 
-  function shutdown() {
-    if (retryTimer) {
-      clearInterval(retryTimer);
-      retryTimer = null;
+  // Keep credentials in this module. Never queue or replay setup uploads.
+  async function requestSetup(verb, payload) {
+    if (!secure) return { status: 503 };
+    if (verb === "get") {
+      return jsonRequest({ baseUrl: httpBase, method: "GET", pathName: "/api/setups/" + encodeURIComponent(payload) });
     }
+    if (verb !== "share" || !activePid) return { status: 401 };
+    const pid = activePid;
+    const reply = await jsonRequest({
+      baseUrl: httpBase,
+      method: "POST",
+      pathName: "/api/setups/" + pid,
+      headers: { Authorization: "Bearer " + token },
+      body: { data: payload },
+    });
+    return pid === activePid ? reply : { status: 401 };
+  }
+
+  function shutdown() {
+    latest = null;
+    activePid = null;
+    clearPending();
   }
 
   log(`[PROFILE] HTTP base: ${httpBase} (derived from ${relayUrl})`);
-  return { handleProfileUpsert, shutdown, _httpBase: httpBase, _token: token };
+  return { handleProfileUpsert, requestSetup, shutdown, _httpBase: httpBase, _token: token };
 }
 
 function optStr(v) {

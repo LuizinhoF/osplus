@@ -1,0 +1,30 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.1.0-dev",
+  "FriendlyName": "OSPlus Debug Schema (authoring only)",
+  "Description": "Minimal reflected game declarations and a typed matchmaking observer authoring helper. NEVER distribute this plugin with the game mod.",
+  "EngineVersion": "5.1.0",
+  "EnabledByDefault": false,
+  "CanContainContent": false,
+  "Plugins": [
+    { "Name": "Niagara", "Enabled": true },
+    { "Name": "GameplayAbilities", "Enabled": true }
+  ],
+  "Modules": [
+    { "Name": "OdyUI", "Type": "Runtime", "LoadingPhase": "Default", "TargetAllowList": ["Editor"], "PlatformAllowList": ["Win64"] },
+    {
+      "Name": "Prometheus",
+      "Type": "Runtime",
+      "LoadingPhase": "Default",
+      "TargetAllowList": ["Editor"],
+      "PlatformAllowList": ["Win64"]
+    },
+    {
+      "Name": "OSPlusDebugAuthoring",
+      "Type": "Editor",
+      "LoadingPhase": "Default",
+      "PlatformAllowList": ["Win64"]
+    }
+  ]
+}

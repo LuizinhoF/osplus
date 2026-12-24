@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const WebSocket = require("ws");
 const { createProfileClient } = require("./profile");
+const { createSetupSharing } = require("./setup_sharing");
 const { createUpdateClient } = require("./update");
 
 // ---------------------------------------------------------------------------
@@ -93,6 +94,8 @@ if (!fs.existsSync(INBOX)) fs.writeFileSync(INBOX, "");
 // ---------------------------------------------------------------------------
 
 const profileClient = createProfileClient({ log: console.log, relayUrl: RELAY_URL });
+const setupSharing = createSetupSharing({ ipcDir: IPC_DIR, requestSetup: profileClient.requestSetup, log: console.log });
+process.on("exit", setupSharing.shutdown);
 
 // ---------------------------------------------------------------------------
 // Outbox tracking — read offset so we only process new lines

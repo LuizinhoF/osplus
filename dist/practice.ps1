@@ -1,0 +1,456 @@
+#requires -Version 5.1
+# Public Windows installer. Build one verified plan for the base mod, Practice,
+# and any new runtime. Only the two exact, owned mod names change in mods.txt.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateSet('Preflight','Install','Uninstall')][string]$Mode,
+    [string]$GamePath,
+    [switch]$Interactive,
+    [switch]$Elevated
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+$party = 'OSPlusPartyPractice'
+$gameHash = '2100f77fd72283b4ae436e7824998df334d571e895314c24a0e0ccb8661b3e1c'
+$steamHash = '4df999c0c8cb12589f0864d52be5d4c775577aeb27fee28b49b188f9ba083eea'
+$runtimeHash = 'df9e6e9a2280972b1c28ce590700feacc752b447204f8baadeb95f5776957055'
+# Same canonical, ordinal-sorted inventories as the Proton installer.
+$practiceInventory = '99508ac9a14abf6858ef546ef28b070034f21a0474e211a05efd4fcb316bb4cd'
+$baseInventory = '2afe3df6a34472c724c187f3784c1b49c91f4509d87e79d039c678af94cfebf1'
+$runtimeInventory = '24ff8226c1cf8664e3c4b9771e052990538a296ee7bce5ada3ecb1cd077457b3'
+$legacyInventory = '87c63431d0d57463f4414f620041c5f2b2baff3bbef61b7b2a71e0205a1368f4'
+
+function Assert-GameClosed {
+    if (Get-Process -Name 'OmegaStrikers','OmegaStrikers-Win64-Shipping','party_practice_transport','OSPlus','OmegaStrikersChat' -ErrorAction SilentlyContinue) {
+        throw 'Close Omega Strikers and wait for its helpers to exit before continuing.'
+    }
+}
+
+function Find-GameFolder {
+    $roots = @("${env:ProgramFiles(x86)}\Steam")
+    foreach ($reg in 'HKCU:\Software\Valve\Steam','HKLM:\SOFTWARE\WOW6432Node\Valve\Steam','HKLM:\SOFTWARE\Valve\Steam') {
+        $entry = Get-ItemProperty -LiteralPath $reg -ErrorAction SilentlyContinue
+        if ($entry) {
+            foreach ($key in 'SteamPath','InstallPath') {
+                if ($entry.PSObject.Properties[$key] -and $entry.$key) { $roots += $entry.$key }
+            }
+        }
+    }
+    $libraries = @($roots)
+    foreach ($root in $roots) {
+        $vdf = Join-Path $root 'steamapps/libraryfolders.vdf'
+        if ([IO.File]::Exists($vdf)) {
+            foreach ($m in [regex]::Matches([IO.File]::ReadAllText($vdf), '"(?:path|\d+)"\s+"([A-Za-z]:[^"]+)"')) {
+                $libraries += $m.Groups[1].Value.Replace('\\','\')
+            }
+        }
+    }
+    $found = @{}
+    foreach ($library in $libraries) {
+        $path = [IO.Path]::GetFullPath((Join-Path $library 'steamapps/common/OmegaStrikers'))
+        if ([IO.File]::Exists((Join-Path $path 'OmegaStrikers.exe'))) { $found[$path] = $true }
+    }
+    if ($found.Count -eq 1) { return @($found.Keys)[0] }
+    if (!$Interactive) { throw 'Specify one Omega Strikers installation with -GamePath.' }
+    foreach ($item in $found.Keys) { Write-Host $item }
+    return (Read-Host 'Enter the full path to your OmegaStrikers folder').Trim().Trim('"')
+}
+
+function Resolve-SafeChild([string]$Root, [string]$Relative) {
+    $path = $Root
+    foreach ($part in ($Relative -split '/')) {
+        if ($part -cnotmatch '^[A-Za-z0-9_.-]+$' -or $part.EndsWith('.')) { throw "Invalid package path: $Relative" }
+        $path = [IO.Path]::Combine($path,$part)
+        if (([IO.File]::Exists($path) -or [IO.Directory]::Exists($path)) -and
+            ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { throw "Refusing link: $path" }
+    }
+    return $path
+}
+
+function Get-Digest($Source) {
+    if ($null -eq $Source) { return $null }
+    if ($Source -is [byte[]]) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash($Source)).Replace('-','').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+    }
+    if ([IO.Directory]::Exists($Source)) { throw "Expected a file: $Source" }
+    if (![IO.File]::Exists($Source)) { return $null }
+    if ([IO.File]::GetAttributes($Source) -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing link: $Source" }
+    return (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Get-Inventory([string[]]$Names, [hashtable]$Hashes) {
+    [array]::Sort($Names,[StringComparer]::Ordinal)
+    # Inputs are portable ASCII paths, never serialized user input.
+    $parts = foreach ($name in $Names) {
+        if ($name -cnotmatch '^[A-Za-z0-9_./-]+$') { throw "Invalid file name: $name" }
+        if ($Hashes) { '"' + $name + '":"' + $Hashes[$name] + '"' } else { '"' + $name + '"' }
+    }
+    $text = if ($Hashes) { '{' + ($parts -join ',') + '}' } else { '[' + ($parts -join ',') + ']' }
+    return Get-Digest $utf8.GetBytes($text)
+}
+
+function Get-RelativeFiles([string]$Root, [string]$Prefix='') {
+    foreach ($item in Get-ChildItem -LiteralPath $Root -Force) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing link: $($item.FullName)" }
+        if ($item.PSIsContainer) { Get-RelativeFiles $item.FullName ($Prefix + $item.Name + '/') }
+        else { $Prefix + $item.Name }
+    }
+}
+
+function Read-Package {
+    $info = [IO.File]::ReadAllText((Resolve-SafeChild $PSScriptRoot 'version.json')) | ConvertFrom-Json
+    if ($info.name -cne 'OSPlus' -or $info.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or [version]$info.version -lt [version]'0.5.0') {
+        throw 'Invalid OSPlus release version.'
+    }
+    $manifest = [IO.File]::ReadAllText((Resolve-SafeChild $PSScriptRoot 'practice/bundle-manifest.json')) | ConvertFrom-Json
+    if ($manifest.schema -ne 20 -or $manifest.bundle -cne $party -or $manifest.ue4ssSha256 -ne $runtimeHash -or
+        $manifest.gameExeSha256 -ne $gameHash -or (Get-Inventory $manifest.files.path) -cne $practiceInventory) {
+        throw 'Unsupported Free Practice package. Extract the complete OSPlus.zip again.'
+    }
+    $sums = @{}
+    foreach ($line in [IO.File]::ReadAllLines((Resolve-SafeChild $PSScriptRoot 'practice/SHA256SUMS'),$utf8)) {
+        if ($line -cnotmatch '^([a-f0-9]{64})  ([A-Za-z0-9_./-]+)$') { throw 'Malformed SHA256SUMS.' }
+        $sums.Add($Matches[2],$Matches[1])
+    }
+    if ($sums.Count -ne $manifest.files.Count) { throw 'Incorrect number of Free Practice checksums.' }
+    $practice = @{}
+    foreach ($item in $manifest.files) {
+        $name = if ($item.path.StartsWith('shared/')) { 'mod/' + $item.path.Substring('shared/OSPlus/'.Length).Replace('Scripts/','scripts/') }
+            else { 'practice/' + $item.path }
+        if ($sums.Keys -cnotcontains $name -or $item.sha256 -ne $sums[$name] -or
+            (Get-Digest (Resolve-SafeChild $PSScriptRoot $name)) -cne $sums[$name]) {
+            throw "Missing or damaged package file: $name"
+        }
+        if ($name.StartsWith('practice/')) { $practice[$name] = $sums[$name] }
+    }
+    $base = Resolve-SafeChild $PSScriptRoot 'mod'
+    $names = @(Get-RelativeFiles $base | Where-Object { $_ -cne 'sidecar/config.json' })
+    if ((Get-Inventory $names) -cne $baseInventory -or !(Get-Digest (Resolve-SafeChild $base 'sidecar/config.json'))) {
+        throw 'Incomplete OSPlus base package. Extract the full archive again.'
+    }
+    return @{Version=$info.version; Practice=$practice; Names=$names; Sums=$sums}
+}
+
+function Get-ModList([string]$Path, [bool]$Managed, [bool]$Removing) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191
+    $text = $utf8.GetString($bytes)
+    if ($bom) { $text = $text.Substring(1) }
+    if ($text.Contains([char]0) -or $text -match '\r(?!\n)') { throw 'Unsupported mods.txt encoding.' }
+    $eol = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lines = [Collections.Generic.List[string]]::new()
+    $seen = @{}
+    foreach ($match in [regex]::Matches($text,'[^\r\n]*(?:\r\n|\n|$)')) {
+        $line = $match.Value
+        if (!$line.Length) { continue }
+        $split = $line.Trim().Replace(' ','').Split(':',2)
+        $name = $split[0]
+        if ($split.Count -eq 2 -and $name -in @('OSPlus',$party,'Keybinds','BPModLoaderMod','OmegaStrikersExplorer','OmegaStrikersTest')) {
+            if ($seen.ContainsKey($name) -or $split[1] -notin @('0','1') -or
+                $name -cnotin @('OSPlus',$party,'Keybinds','BPModLoaderMod','OmegaStrikersExplorer','OmegaStrikersTest')) {
+                throw "Ambiguous mods.txt entry: $line"
+            }
+            $seen[$name] = @{At=$lines.Count; Enabled=$split[1] -eq '1'}
+            if ($name -eq 'OSPlus' -or $name -eq $party) { continue }
+        }
+        $lines.Add($line)
+    }
+    if (!$Managed -and $seen[$party]) { throw 'An unmanaged Free Practice entry exists in mods.txt.' }
+    if (!$Removing) {
+        foreach ($name in 'OmegaStrikersExplorer','OmegaStrikersTest') {
+            if ($seen[$name] -and $seen[$name].Enabled) { throw "Disable $name before installing." }
+        }
+        $index = if ($seen['Keybinds']) { $seen.Keybinds.At } else { $lines.Count }
+        if (!$seen['BPModLoaderMod'] -or !$seen.BPModLoaderMod.Enabled -or $seen.BPModLoaderMod.At -ge $index) {
+            throw 'Enable BPModLoaderMod before Keybinds in mods.txt.'
+        }
+        while ($index -gt ($seen.BPModLoaderMod.At+1) -and $lines[$index-1].Trim() -match '^(;|$)') { $index-- }
+        if ($index -and !$lines[$index-1].EndsWith("`n")) { $lines[$index-1] += $eol }
+        $lines.Insert($index, "OSPlus : 1$eol$party : 1$eol")
+    }
+    $encoding = [Text.UTF8Encoding]::new($bom)
+    return ,([byte[]]($encoding.GetPreamble() + $encoding.GetBytes(($lines -join ''))))
+}
+
+function Read-Receipt([string]$Path,[string[]]$Expected) {
+    $record = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
+    $prior = @{}
+    foreach ($prop in $record.files.PSObject.Properties) {
+        if ($prop.Name -cnotin $Expected -or $prop.Value -cnotmatch '^[a-f0-9]{64}$') { throw "Invalid ownership record: $Path" }
+        $prior.Add($prop.Name,$prop.Value)
+    }
+    if ($record.schema -ne 1 -or $prior.Count -ne $Expected.Count) { throw "Incomplete ownership record: $Path" }
+    return $prior
+}
+
+function Get-ReceiptBytes([hashtable]$Files) {
+    $json = @{schema=1;files=$Files} | ConvertTo-Json -Compress
+    return ,$utf8.GetBytes($json)
+}
+
+function Add-Change([string]$Target,$Source,[string]$Expected,[string]$Before) {
+    $old = Get-Digest $Target
+    if ($PSBoundParameters.ContainsKey('Before') -and [string]$old -cne $Before) {
+        throw "Missing, modified or unmanaged file. Preserve your edits and restore the original first: $Target"
+    }
+    $after = Get-Digest $Source
+    if ($null -ne $Source -and (!$after -or ($Expected -and $after -cne $Expected))) { throw "Invalid source for $Target" }
+    $plan.Add([pscustomobject]@{Target=$Target; Source=$Source; Old=$old; New=$after; Backup=$null})
+}
+
+function Invoke-Changes {
+    $changed = [Collections.Generic.List[object]]::new()
+    $created = [Collections.Generic.List[string]]::new()
+    $staged = $null
+    $success = $false
+    try {
+        Assert-GameClosed
+        foreach ($step in $plan) {
+            $path = $step.Target
+            if ((Get-Digest $path) -cne $step.Old) { throw "Changed during installation: $path" }
+            if ($step.Old -ceq $step.New) { continue }
+            $dir = [IO.Path]::GetDirectoryName($path)
+            if ($step.New) {
+                if (![IO.Directory]::Exists($dir)) {
+                    $created.Add($dir)
+                    [IO.Directory]::CreateDirectory($dir) | Out-Null
+                }
+                $staged = Join-Path $dir ([IO.Path]::GetRandomFileName())
+                if ($step.Source -is [byte[]]) { [IO.File]::WriteAllBytes($staged,$step.Source) }
+                else { [IO.File]::Copy($step.Source,$staged) }
+                Unblock-File -LiteralPath $staged
+                if ((Get-Digest $staged) -cne $step.New) { throw "Failed staging $path" }
+            }
+            if ($step.Old) {
+                $step.Backup = Join-Path $dir ([IO.Path]::GetRandomFileName())
+                if ($step.New) { [IO.File]::Replace($staged,$path,$step.Backup) }
+                else { [IO.File]::Move($path,$step.Backup) }
+            } else { [IO.File]::Move($staged,$path) }
+            $staged = $null
+            $changed.Add($step)
+            if ((Get-Digest $path) -cne $step.New) { throw "Verification failed: $path" }
+        }
+        $success = $true
+    } catch {
+        $failure = $_
+        for ($i=$changed.Count-1; $i -ge 0; $i--) {
+            $step = $changed[$i]
+            try {
+                if ((Get-Digest $step.Target) -cne $step.New) { throw 'Concurrent edit' }
+                if ($step.New) { [IO.File]::Delete($step.Target) }
+                if ($step.Backup) { [IO.File]::Move($step.Backup,$step.Target) }
+            } catch { Write-Warning "Could not roll back $($step.Target). Backup: $($step.Backup)" }
+        }
+        throw $failure
+    } finally {
+        if ($staged -and [IO.File]::Exists($staged)) { [IO.File]::Delete($staged) }
+        if ($success) {
+            foreach ($step in $changed) {
+                if ($step.Backup) {
+                    try { [IO.File]::Delete($step.Backup) } catch { Write-Warning "Retained backup: $($step.Backup)" }
+                }
+            }
+        } else {
+            foreach ($dir in $created) { try { [IO.Directory]::Delete($dir) } catch {} }
+        }
+    }
+}
+
+function Invoke-OSPlusRelease {
+    $removing = $Mode -eq 'Uninstall'
+    Assert-GameClosed
+    $release = Read-Package
+    $game = if ($GamePath) { $GamePath } else { Find-GameFolder }
+    if (!$game -or ![IO.Path]::IsPathRooted($game)) { throw 'Expected an absolute game path.' }
+    $game = [IO.Path]::GetFullPath($game).TrimEnd('\','/')
+    if (![IO.File]::Exists((Resolve-SafeChild $game 'OmegaStrikers.exe')) -or
+        ([IO.File]::GetAttributes($game) -band [IO.FileAttributes]::ReparsePoint)) { throw "Invalid game folder: $game" }
+    Write-Host "Omega Strikers: $game"
+    $bin = Resolve-SafeChild $game 'OmegaStrikers/Binaries/Win64'
+    $mods = Resolve-SafeChild $bin 'Mods'
+    $paks = Resolve-SafeChild $game 'OmegaStrikers/Content/Paks/LogicMods'
+    $base = Resolve-SafeChild $mods 'OSPlus'
+    $mod = Resolve-SafeChild $mods $party
+    $txt = Resolve-SafeChild $mods 'mods.txt'
+    $marker = Resolve-SafeChild $base 'version.json'
+    $baseReceipt = Resolve-SafeChild $base '.osplus-public.json'
+    $receipt = Resolve-SafeChild $mod '.osplus-public.json'
+    $previous = @{}
+    foreach ($path in $receipt,$baseReceipt,$marker,$txt) { $previous[$path] = Get-Digest $path }
+    $managed = [bool]$previous[$receipt]
+    if ($managed -ne [bool]$previous[$baseReceipt]) { throw 'Incomplete OSPlus installation receipts.' }
+    if ([IO.File]::Exists((Resolve-SafeChild $bin 'ue4ss/UE4SS.dll'))) { throw 'This package requires the flat Win64 UE4SS installation.' }
+    $restore = Resolve-SafeChild $mod '.restore'
+    $privateReceipt = Resolve-SafeChild $mod '.restore/install-receipt.json'
+    if ((Test-Path -LiteralPath (Resolve-SafeChild $mod '.restore-linux.json')) -or
+        ((Test-Path -LiteralPath $restore) -and (![IO.File]::Exists($privateReceipt) -or
+            ([IO.File]::ReadAllText($privateReceipt) | ConvertFrom-Json).state -cne 'restored'))) {
+        throw 'Use your private Free Practice uninstaller first. This preserves the backups needed for restoration.'
+    }
+    if (Test-Path -LiteralPath (Resolve-SafeChild $mod 'enabled.txt')) { throw 'Remove the manual Practice enable marker first.' }
+    $prior = @{}
+    $basePrior = @{}
+    $baseNames = @($release.Names | ForEach-Object { "mod/$_" }) + 'version.json'
+    if ($managed) {
+        $prior = Read-Receipt $receipt $release.Practice.Keys
+        $basePrior = Read-Receipt $baseReceipt $baseNames
+    } elseif ($removing) { throw 'Missing public installation receipt. Use the matching original uninstaller.' }
+    elseif (Test-Path -LiteralPath $mod) {
+        if ((Get-RelativeFiles $mod | Where-Object { !$_.StartsWith('.restore/') })) {
+            throw 'Unmanaged Practice files found. Restore the previous installation first.'
+        }
+    }
+
+    $plan = [Collections.Generic.List[object]]::new()
+    $runtime = Resolve-SafeChild $bin 'UE4SS.dll'
+    $listing = $txt
+    if (!$removing) {
+        $exe = Resolve-SafeChild $bin 'OmegaStrikers-Win64-Shipping.exe'
+        $steam = Resolve-SafeChild $game 'Engine/Binaries/ThirdParty/Steamworks/Steamv153/Win64/steam_api64.dll'
+        if ((Get-Digest $exe) -cne $gameHash -or (Get-Digest $steam) -cne $steamHash) {
+            throw 'Unsupported Omega Strikers or Steam build. Use the OSPlus package for your game version.'
+        }
+        foreach ($name in 'OmegaStrikersExplorer','OmegaStrikersTest') {
+            if (Test-Path -LiteralPath (Resolve-SafeChild $mods "$name/enabled.txt")) { throw "Disable $name before installing." }
+        }
+        $runtimeDir = $bin
+        if (![IO.File]::Exists($runtime)) {
+            $runtimeDir = Resolve-SafeChild $PSScriptRoot 'ue4ss-files'
+            $files = @(Get-RelativeFiles $runtimeDir)
+            if ((Get-Inventory $files) -cne $runtimeInventory) { throw 'Missing or unexpected UE4SS package files.' }
+            # Optional UE4SS removal keeps mods.txt for other mods. Reuse the
+            # player's list on reinstall, subject to the same ordering checks.
+            if (!$previous[$txt]) { $listing = Resolve-SafeChild $runtimeDir 'Mods/mods.txt' }
+            foreach ($name in $files) {
+                if ($name -ceq 'Mods/mods.txt') { continue }
+                $target = Resolve-SafeChild $bin $name
+                $source = Resolve-SafeChild $runtimeDir $name
+                $retained = Get-Digest $target
+                if (!$retained) {
+                    Add-Change $target $source -Before ''
+                } elseif ($name.EndsWith('.dll') -and $retained -cne (Get-Digest $source)) {
+                    throw "Unrecognized runtime binary: $target"
+                }
+                # Optional removal preserves custom settings and other mods.
+                # Reinstall only fills gaps in that retained installation.
+            }
+        }
+        if ((Get-Digest (Resolve-SafeChild $runtimeDir 'UE4SS.dll')) -cne $runtimeHash) { throw 'Expected UE4SS 3.0.1-946-g265115c0.' }
+        foreach ($rel in 'dwmapi.dll','Mods/BPModLoaderMod/Scripts/main.lua','Mods/shared/UEHelpers/UEHelpers.lua') {
+            if (!(Get-Digest (Resolve-SafeChild $runtimeDir $rel))) { throw "Missing runtime file: $rel" }
+        }
+    }
+    $nextList = Get-ModList $listing $managed $removing
+    $existing = @{}
+    $baseFiles = @{}
+    foreach ($name in $release.Names) {
+        $key = "mod/$name"
+        $dest = if ($name -ceq 'OSPlus.pak') { Resolve-SafeChild $paks $name }
+                else { Resolve-SafeChild $base $name.Replace('scripts/','Scripts/') }
+        $existing[$name] = Get-Digest $dest
+        $before = if ($managed) { $basePrior[$key] } else { $existing[$name] }
+        $src = if (!$removing) { Resolve-SafeChild $PSScriptRoot $key }
+        Add-Change $dest $src $release.Sums[$key] $before
+        $baseFiles[$key] = $plan[$plan.Count-1].New
+    }
+    if (!$managed -and ([IO.File]::Exists($marker) -or ($existing.Values | Where-Object { $_ }))) {
+        if (![IO.File]::Exists($marker) -or ([IO.File]::ReadAllText($marker) | ConvertFrom-Json).version -cne '0.4.1' -or
+            (Get-Inventory $release.Names $existing) -cne $legacyInventory) {
+            throw 'Unrecognized OSPlus installation. Preserve your edits and restore the official 0.4.1 release first.'
+        }
+    }
+    $cfg = Resolve-SafeChild $base 'sidecar/config.json'
+    if (!$removing -and !(Get-Digest $cfg)) {
+        Add-Change $cfg (Resolve-SafeChild $PSScriptRoot 'mod/sidecar/config.json') -Before ''
+    }
+    foreach ($key in $release.Practice.Keys) {
+        $parts = $key.Split('/',3)
+        $dest = if ($parts[1] -ceq 'pak') { Resolve-SafeChild $paks $parts[2] } else { Resolve-SafeChild $mod $parts[2] }
+        $src = if (!$removing) { Resolve-SafeChild $PSScriptRoot $key }
+        Add-Change $dest $src $release.Practice[$key] $prior[$key]
+    }
+    $baseFiles['version.json'] = Get-Digest (Resolve-SafeChild $PSScriptRoot 'version.json')
+    if ($removing) {
+        Add-Change $receipt $null -Before $previous[$receipt]
+        Add-Change $baseReceipt $null -Before $previous[$baseReceipt]
+    } else {
+        Add-Change $receipt (Get-ReceiptBytes $release.Practice) -Before $previous[$receipt]
+        Add-Change $baseReceipt (Get-ReceiptBytes $baseFiles) -Before $previous[$baseReceipt]
+    }
+    Add-Change $txt $nextList -Before $previous[$txt]
+    $source = if (!$removing) { Resolve-SafeChild $PSScriptRoot 'version.json' }
+    $oldMarker = if ($managed) { $basePrior['version.json'] } else { $previous[$marker] }
+    Add-Change $marker $source $baseFiles['version.json'] $oldMarker
+    if ($Mode -eq 'Preflight') { Write-Host '[OK] Preflight complete. No files changed.'; return }
+    if ($removing) { $plan.Reverse() }
+    Invoke-Changes
+    if ($removing) {
+        foreach ($dir in 'Scripts','native','') {
+            $target = if ($dir) { Resolve-SafeChild $mod $dir } else { $mod }
+            try { [IO.Directory]::Delete($target) } catch {} # Never remove unrelated files or .restore.
+        }
+        Write-Host '[OK] OSPlus and Free Practice removed.'
+        if ($Interactive) { Remove-OptionalData }
+    } else {
+        Write-Host "[OK] Installed OSPlus $($release.Version) with Free Practice."
+        Write-Host 'Launch Omega Strikers normally. Choose Free Practice from the home screen.'
+        Write-Host "Config: $cfg"
+    }
+}
+
+
+function Remove-OptionalData {
+    # Keep shared files unless the player explicitly opts in. Only remove
+    # unchanged copies of this archive's UE4SS files, never other mods.
+    if ((Read-Host 'Remove UE4SS too? Keep it for other mods. [y/N]') -eq 'y') {
+        Assert-GameClosed
+        $runtimeDir = Resolve-SafeChild $PSScriptRoot 'ue4ss-files'
+        $files = @(Get-RelativeFiles $runtimeDir)
+        if ((Get-Inventory $files) -cne $runtimeInventory) { throw 'Unexpected UE4SS package contents.' }
+        $plan = [Collections.Generic.List[object]]::new()
+        foreach ($name in $files) {
+            if ($name -ceq 'Mods/mods.txt') { continue }
+            $target = Resolve-SafeChild $bin $name
+            $original = Get-Digest (Resolve-SafeChild $runtimeDir $name)
+            if ((Get-Digest $target) -ceq $original) { Add-Change $target $null -Before $original }
+        }
+        Invoke-Changes
+        Write-Host '[OK] Removed matching UE4SS files. Custom files and mods.txt were preserved.'
+    }
+    if ((Read-Host 'Delete local OSPlus saves, settings, logs and account token? This cannot be undone. [y/N]') -eq 'y') {
+        Assert-GameClosed
+        $local = Resolve-SafeChild ([Environment]::GetFolderPath('LocalApplicationData')) 'OSPlus'
+        if ([IO.Directory]::Exists($local)) {
+            # Validate the entire local tree before any deletion.
+            $null = Get-RelativeFiles $local
+            Remove-Item -LiteralPath $local -Recurse -Force
+        }
+        if ([IO.File]::Exists($cfg)) { Remove-Item -LiteralPath $cfg -Force }
+    }
+}
+
+function Start-InteractiveRelease {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        if ($Elevated) { throw 'Administrator access was not granted.' }
+        if ($GamePath) { throw 'Run explicit -GamePath installations from an elevated terminal.' }
+        $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Mode ' + $Mode + ' -Interactive -Elevated'
+        # Interactive Steam path fallback and uninstall prompts need a visible console.
+        $child = Start-Process -FilePath "$PSHOME\powershell.exe" -ArgumentList $arguments -Verb RunAs -PassThru -Wait
+        exit $child.ExitCode
+    }
+}
+
+try {
+    if ($Interactive) { Start-InteractiveRelease }
+    Invoke-OSPlusRelease
+    if ($Elevated) { $null = Read-Host 'Press Enter to close' }
+} catch {
+    Write-Error $_.Exception.Message -ErrorAction Continue
+    if ($Elevated) { $null = Read-Host 'Press Enter to close' }
+    exit 1
+}

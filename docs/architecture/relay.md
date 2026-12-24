@@ -88,8 +88,8 @@ flat JSONL files plus a single heartbeat file.
 | File | Writer | Reader | Purpose |
 |---|---|---|---|
 | `outbox.jsonl` | Lua mod | Sidecar | Outgoing messages (chat sends, room joins/leaves, profile upserts, lifecycle update checks). One JSON object per line. Sidecar tracks read offset. |
-| `inbox.jsonl` | Sidecar | Lua mod | Incoming messages (chat from other players, room presence updates, update availability, errors). One JSON object per line. Lua polls every ~90 ms (3 ticks at 30 ms). |
-| `heartbeat.txt` | Lua mod | Sidecar | Lua's "I'm alive" beacon. Touched every 5 s. Sidecar **exits** if no heartbeat for 20 s (with a 30 s startup grace) — this is how the sidecar knows the game closed. |
+| `inbox.jsonl` | Sidecar | Lua mod | Incoming messages (chat from other players, room presence updates, update availability, errors). One JSON object per line. Lua polls every 10 game-thread callbacks (at least ~300 ms; longer during stalls). |
+| `heartbeat.txt` | Lua mod | Sidecar | Lua's "I'm alive" beacon. Touched by a separate file-only background timer every 5 s. Sidecar **exits** if no heartbeat for 20 s (with a 30 s startup grace) — this is how the sidecar knows the game closed. |
 | `sidecar.log` | Sidecar | (operator) | Sidecar's persistent log. On Windows the sidecar usually runs hidden via the wscript.exe shim; on Proton it is launched directly. Either way stdout is unreliable for users, so we mirror everything to this file. Truncated at each start. |
 
 **Format.** All IPC messages are flat JSON objects with a
@@ -218,6 +218,33 @@ Per [ADR 0002 → A-2](../decisions/0002-profile-storage.md#decision):
 - **Captures** (future feature, not yet shipped) will use the
   same auth surface and a separate `data/osplus_captures.sqlite3`
   per [ADR 0002 → R-Y](../decisions/0002-profile-storage.md#decision).
+
+### Shared Practice setups
+
+The private r56 client uses the same HTTPS service and paired profile as
+the rest of OSPlus. Only confirmation on a saved lineup allows an upload.
+*POST /api/setups/{prometheusId}* sends a bearer token and a JSON object
+with one string field **data**. The server validates the v1–3 portable
+format (512 KiB max), verifies ownership and derives the display name
+from the profile. Repeating the same bytes as the same owner returns
+the original code and credit. The SQLite **shared_setups** table stores
+immutable snapshots separately from player profiles. Quotas are 64 MiB per
+owner and 512 MiB overall, charging at least 1 KiB per record.
+
+*GET /api/setups/{code}* returns **code**, **creator** and **data** to
+anyone with the code. There is no public index, expiry, update or revoke
+route. Local deletion does not remove the server copy. Keep codes out of
+access logs. Requests return no-store responses. The game checks the
+payload again, including asset availability and map before applying it.
+
+The bridge uses the PartyPractice folder under the existing IPC root.
+**Share.ready** identifies one helper process. Lua stages **Share.request**
+with a unique request ID, verb and payload separated by LF. The helper
+claims it by rename. **Share.response** contains ID, status, code, creator
+and optional data. Only a matching response for the current view is used.
+The **copy** verb writes only a validated code to the local clipboard.
+**get** receives only a complete code. **share** sends only portable bytes.
+Credentials stay in the helper. Never replay writes on reconnect.
 
 ### HTTPS GET — stable update availability
 

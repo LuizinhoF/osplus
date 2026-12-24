@@ -3,6 +3,7 @@ local log   = require("log")
 local utils = require("utils")
 local assets = require("assets")
 local identity = require("identity")
+local UEHelpers = require("UEHelpers")
 
 local M = {}
 
@@ -23,6 +24,10 @@ M.currentRevealOpponents = false
 M.presenceRevision = 0
 local presenceSeed = nil
 local opponentsRevealed = false
+-- The Enter keybind runs on the input thread. Keep only scalars across
+-- dispatch; a key pressed in a DM must not travel to gameplay or another map.
+local inputRevision = 0
+local socialDismissalFrame = nil
 M.roomDelayTicks = 0
 M.messages = {}
 M.feedTicks = 0
@@ -500,21 +505,41 @@ end
 -- nil, causing the chat to vanish mid-match. The seed doesn't blip.
 -- ---------------------------------------------------------------------------
 
+local function currentChatWorld()
+    local viewport = UEHelpers.GetGameViewportClient()
+    if not viewport or not viewport:IsValid() then return nil end
+    local world = viewport:GetWorld()
+    if world and world:IsValid() then return world end
+    return nil
+end
+
+local function sameChatWorld(a, b)
+    return a and b and a:IsValid() and b:IsValid() and a:GetAddress() == b:GetAddress()
+end
+
 local function readMatchState()
-    local ok, seed, phase = pcall(function()
-        local gs = FindFirstOf("GameState_Game_C")
-        if not gs or not gs:IsValid() then
-            gs = FindFirstOf("GameState_Tutorial_C")
-        end
+    local ok, seed, phase, world = pcall(function()
+        local world = currentChatWorld()
+        if not world then return nil end
+        -- UWorld.GameState is reflected in the shipping Engine.lua dump. Keep
+        -- recovery polling scoped to the viewport instead of searching every
+        -- live UObject twice per room check (including old travel worlds).
+        local gs = world.GameState
         if not gs or not gs:IsValid() then return nil end
+        -- Preserve derived modes such as GameState_ClarionCorp. UE4SS's
+        -- IsA(full path) performs exact class lookup, without an object scan.
+        if not gs:IsA("/Game/Prometheus/Blueprints/Core/GameState_Game.GameState_Game_C")
+            and not gs:IsA("/Game/Prometheus/Blueprints/Core/GameState_Tutorial.GameState_Tutorial_C") then return nil end
+        if not sameChatWorld(gs:GetWorld(), world) then return nil end
         local matchSeed = gs.CurrentMatchSeed
         -- The field/EMatchPhase.InGame=5 are present in the stored game dump.
         -- A failed phase read must not break the established seed room gate.
         local phaseOk, matchPhase = pcall(function() return gs.CurrentMatchPhase end)
-        return matchSeed, phaseOk and matchPhase or nil
+        if not sameChatWorld(currentChatWorld(), world) then return nil end
+        return matchSeed, phaseOk and matchPhase or nil, world
     end)
     if ok and seed and type(seed) == "number" and seed ~= 0 then
-        return seed, type(phase) == "number" and phase or nil
+        return seed, type(phase) == "number" and phase or nil, world
     end
     return nil
 end
@@ -600,8 +625,8 @@ local function readValidObject(obj)
     return true
 end
 
-local function readLocalPlayerChatState()
-    local state = {
+local function emptyPlayerChatState()
+    return {
         team = nil,
         rawTeam = nil,
         isSpectator = false,
@@ -614,12 +639,23 @@ local function readLocalPlayerChatState()
             hasSpectatedPlayer = nil,
         },
     }
+end
 
-    local ok = pcall(function()
-        local pc = utils.getPlayerController()
-        if not pc or not pc:IsValid() then return end
+local function readLocalPlayerChatState(world)
+    local state = emptyPlayerChatState()
+
+    local ok, admitted = pcall(function()
+        world = world or currentChatWorld()
+        if not world or not sameChatWorld(currentChatWorld(), world) then return false end
+        -- UEHelpers.GetPlayerController enumerates all controller UObjects.
+        -- The native world-scoped getter prefers this world's local player.
+        local pc = UEHelpers.GetGameplayStatics():GetPlayerController(world, 0)
+        if not pc or not pc:IsValid() or not sameChatWorld(pc:GetWorld(), world) then return false end
+        -- With no local player yet, native GetPlayerController can fall back
+        -- to a remote controller from GameState.PlayerArray in this world.
+        if pc:IsLocalController() ~= true then return false end
         local ps = pc.PlayerState
-        if not ps or not ps:IsValid() then return end
+        if not ps or not ps:IsValid() or not sameChatWorld(ps:GetWorld(), world) then return false end
 
         state.rawTeam = tonumber(ps.AssignedTeam)
 
@@ -640,9 +676,10 @@ local function readLocalPlayerChatState()
 
         local okSpectatedPlayer, spectatedPlayer = pcall(function() return ps:GetSpectatedPlayer() end)
         if okSpectatedPlayer then state.signals.hasSpectatedPlayer = readValidObject(spectatedPlayer) end
+        return sameChatWorld(currentChatWorld(), world)
     end)
 
-    if not ok then return state end
+    if not ok or not admitted then return emptyPlayerChatState(), false end
 
     state.isSpectator =
         state.signals.isOnlyFn == true or
@@ -654,7 +691,7 @@ local function readLocalPlayerChatState()
         state.team = normalizeAssignedTeam(state.rawTeam)
     end
 
-    return state
+    return state, true
 end
 
 local CHANNEL_WIDGETS = {
@@ -814,7 +851,8 @@ local function parseChatAudience(text)
     local trimmed = text:match("^%s*(.-)%s*$") or ""
     if trimmed == "" then return nil end
 
-    local state = readLocalPlayerChatState()
+    local state, admitted = readLocalPlayerChatState()
+    if not admitted then return nil end
     local defaultTeam = state.team
     local isSpectator = state.isSpectator == true
     local cmd, rest = trimmed:match("^/(%S+)%s*(.*)$")
@@ -868,8 +906,13 @@ local function parseChatAudience(text)
     return audience, targetTeam, trimmed
 end
 
-local function tryJoinRoom()
-    local seed, phase = readMatchState()
+local leaveRoom
+
+local function tryJoinRoom(seed, phase, world)
+    if not world then seed, phase, world = readMatchState() end
+    if not world then leaveRoom(); return end
+    local state, admitted = readLocalPlayerChatState(world)
+    if not admitted then leaveRoom(); return end
     local code = seed and seedToCode(seed) or nil
     if seed ~= presenceSeed then
         presenceSeed = seed
@@ -880,7 +923,6 @@ local function tryJoinRoom()
     -- Unlock only on explicit gameplay evidence for this seed, then retain
     -- it through KOs, goals and between-set drafts. Never gate on Pawn.
     if seed and phase == 5 then opponentsRevealed = true end
-    local state = readLocalPlayerChatState()
     local team = state.team
     local rawTeam = state.rawTeam
     local isSpectator = state.isSpectator == true
@@ -948,7 +990,9 @@ local function tryJoinRoom()
     end
 end
 
-local function leaveRoom()
+leaveRoom = function()
+    inputRevision = inputRevision + 1
+    socialDismissalFrame = nil
     presenceSeed = nil
     opponentsRevealed = false
     M.currentRevealOpponents = false
@@ -1049,10 +1093,11 @@ function M.tickMatchProbe()
         matchExitTimer = matchExitTimer - 1
         if matchExitTimer <= 0 then
             matchExitTimer = MATCH_EXIT_CHECK_TICKS
-            if not isInMatch() then
+            local seed, phase, world = readMatchState()
+            if not seed then
                 endMatch("seed gone")
             else
-                tryJoinRoom()
+                tryJoinRoom(seed, phase, world)
             end
         end
     end
@@ -1068,6 +1113,69 @@ end
 
 local wasTyping = false
 
+local SOCIAL_MENUS = {
+    WBP_SocialModal_C = true,
+    WBP_FriendChatModal_C = true,
+    WBP_FriendChat_StartChatModal_C = true,
+}
+
+-- A retired menu can still have a Lua wrapper. GetFullName checks for a
+-- null native pointer in the pinned UE4SS build; GetClass does not.
+local function menuClass(menu)
+    if not menu then return nil end
+    local ok, name = pcall(function() return menu:GetFullName() end)
+    if ok and type(name) == "string" then return name:match("^(%S+) ") end
+end
+
+-- Resolve only the local modal at the moment of an open request. A DM can
+-- already have committed its text and lost keyboard focus by this point.
+local function socialMenuOwnsInput(world, pc)
+    local hud = pc:GetHUD()
+    if not hud or not hud:IsValid() or not hud:IsA("/Script/OdyUI.OdyHUD") then return false end
+    local router = hud:GetUIRouter()
+    if not router or not router:IsValid() or not sameChatWorld(router:GetOwningPlayer(), pc) then return false end
+    local top = router:GetTopOfStack(true)
+    return SOCIAL_MENUS[menuClass(top)] == true and top:IsValid()
+        and StaticFindObject("/Script/Engine.KismetSystemLibrary:IsValid")(UEHelpers.GetKismetSystemLibrary(), top) == true
+        and sameChatWorld(top:GetWorld(), world) and sameChatWorld(top:GetOwningPlayer(), pc)
+        and top.DisplayState ~= 0
+end
+
+local function anotherMenuOwnsInput()
+    local ok, blocked = pcall(function()
+        if socialDismissalFrame then
+            -- Slate can dismiss the modal before UE4SS observes this Enter.
+            -- Allow one engine tick for dispatch, even during paused setup.
+            local dismissed = socialDismissalFrame
+            socialDismissalFrame = nil
+            local elapsed = UEHelpers.GetKismetSystemLibrary():GetFrameCount() - dismissed
+            if elapsed >= 0 and elapsed <= 1 then
+                socialDismissalFrame = dismissed
+                return true
+            end
+        end
+        local world = currentChatWorld()
+        if not world then return true end
+        local pc = UEHelpers.GetGameplayStatics():GetPlayerController(world, 0)
+        if not pc or not pc:IsValid() or not sameChatWorld(pc:GetWorld(), world)
+            or pc:IsLocalController() ~= true then return true end
+        if socialMenuOwnsInput(world, pc) then return true end
+        for _, picker in ipairs(FindAllOf("WBP_PracticePicker_C") or {}) do
+            if picker:IsValid() and StaticFindObject("/Script/Engine.KismetSystemLibrary:IsValid")(
+                UEHelpers.GetKismetSystemLibrary(), picker) == true and picker:GetClass():GetFullName() ==
+                "WidgetBlueprintGeneratedClass /Game/Mods/OSPlusPracticeUI/WBP_PracticePicker.WBP_PracticePicker_C" then
+                local pickerWorld, owner = picker:GetWorld(), picker:GetOwningPlayer()
+                if pickerWorld and pickerWorld:IsValid() and pickerWorld:GetAddress() == world:GetAddress()
+                    and owner and owner:IsValid() and owner:GetAddress() == pc:GetAddress()
+                    and picker.IsOpen == true then return true end
+            end
+        end
+        return false
+    end)
+    -- A failed ownership read must not steal another widget's input.
+    return not ok or blocked
+end
+
 local function applyClosedPresentation()
     setChatHeight(cfg.CHAT_PASSIVE_HEIGHT, false)
     if overlaysActive() then
@@ -1082,10 +1190,6 @@ local function applyClosedPresentation()
 end
 
 function M.open()
-    if not ensureWidget() then
-        log.log("[CHAT] Cannot open: widget not found")
-        return
-    end
     if M.isTyping() then
         log.log("[CHAT] open() blocked: already typing")
         return
@@ -1096,6 +1200,11 @@ function M.open()
     end
     if overlaysActive() then
         log.log("[CHAT] Cannot open: native menu is active")
+        return
+    end
+    if anotherMenuOwnsInput() then return end
+    if not ensureWidget() then
+        log.log("[CHAT] Cannot open: widget not found")
         return
     end
     M.showWidget()
@@ -1127,19 +1236,6 @@ local function unwrapHookValue(value)
     return value
 end
 
-local function overlayKindFromContext(context)
-    local object = unwrapHookValue(context)
-    if not object then return nil end
-    local ok, className = pcall(function()
-        return object:GetClass():GetFName():ToString()
-    end)
-    if not ok or not className then return nil end
-    -- WBP_InGameMenu_PC is the always-on match HUD, not the Escape screen.
-    -- See docs/learnings/chat-settings-lifecycle-suppression.md.
-    if className:find("WBP_SettingsHub", 1, true) then return "settings" end
-    return nil
-end
-
 local function setOverlayFlag(kind, active, source)
     if not kind or M.overlayFlags[kind] == active then return end
     M.overlayFlags[kind] = active
@@ -1154,8 +1250,18 @@ local function setOverlayFlag(kind, active, source)
 end
 
 local function handleOverlayNavigation(context, active, source)
-    local kind = overlayKindFromContext(context)
-    if kind then setOverlayFlag(kind, active, source) end
+    local class = menuClass(unwrapHookValue(context))
+    -- WBP_InGameMenu_PC is the always-on match HUD. Only Settings owns
+    -- passive feed visibility; social menus just take priority over Enter.
+    if class and class:find("WBP_SettingsHub", 1, true) then
+        setOverlayFlag("settings", active, source)
+    elseif SOCIAL_MENUS[class] and M.inMatch then
+        inputRevision = inputRevision + 1
+        if not active then
+            local ok, frame = pcall(function() return UEHelpers.GetKismetSystemLibrary():GetFrameCount() end)
+            socialDismissalFrame = ok and type(frame) == "number" and frame or nil
+        end
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -1278,8 +1384,9 @@ end
 -- feature's M.onMapLoaded / M.reset hooks from there.
 function M.init()
     RegisterKeyBind(cfg.CHAT_KEY, function()
+        local revision = inputRevision
         ExecuteInGameThread(function()
-            if not M.isTyping() then
+            if revision == inputRevision and not M.isTyping() then
                 M.open()
             end
         end)

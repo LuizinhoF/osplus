@@ -316,6 +316,24 @@ function M.getEmoteDisplay(emote)
     })
 end
 
+-- Scalar variant for incremental creation of owned tiles.
+function M.getEmoteTile(emote)
+    local d = M.getEmoteDisplay(emote)
+    if not d then return nil end
+    return {
+        Id = d.id or "",
+        Name = d.name or "",
+        Icon = d.icon or "",
+        Description = d.description or "",
+        Tags = d.tags or {},
+        TagsPacked = d.tags_packed or "[]",
+        TagsDisplay = d.tags_display or "",
+        SearchText = d.search_text or "",
+        Source = d.source or "native",
+        VisualAssetPath = d.visual_asset_path or d.icon or "",
+    }
+end
+
 -- Build a Lua array of emote display tables from a TArray<UPMEmoticonUIData>.
 -- The returned shape uses PascalCase keys (Id / Name / Icon) so it marshals
 -- directly to a BP struct with matching field names. Also returns a parallel
@@ -330,23 +348,10 @@ local function emoteDisplaysFromArray(tarr)
     local byId = {}
     for i = 1, n do
         local emote = tarr[i]
-        if emote then
-            local d = M.getEmoteDisplay(emote)
-            if d then
-                displays[#displays + 1] = {
-                    Id = d.id or "",
-                    Name = d.name or "",
-                    Icon = d.icon or "",
-                    Description = d.description or "",
-                    Tags = d.tags or {},
-                    TagsPacked = d.tags_packed or "[]",
-                    TagsDisplay = d.tags_display or "",
-                    SearchText = d.search_text or "",
-                    Source = d.source or "native",
-                    VisualAssetPath = d.visual_asset_path or d.icon or "",
-                }
-                if d.id then byId[d.id] = emote end
-            end
+        local d = M.getEmoteTile(emote)
+        if d then
+            displays[#displays + 1] = d
+            if d.Id ~= "" then byId[d.Id] = emote end
         end
     end
     return displays, byId
@@ -362,15 +367,13 @@ function M.getEmoteFilterChips(displays)
     return metadata.buildFilterChips(displays)
 end
 
--- Returns just the displays array. The equipped emote set is a subset of
--- owned, so byId from getOwnedEmoteDisplays already covers any equip-target
--- resolution.
+-- Return the equipped id map too. Slot swaps must work before the last
+-- owned emote has been rendered.
 function M.getEquippedEmoteDisplays(reactions)
-    if not reactions then return {} end
+    if not reactions then return {}, {} end
     local arr = nil
     pcall(function() arr = reactions.Emoticons end)
-    local displays = emoteDisplaysFromArray(arr)
-    return displays
+    return emoteDisplaysFromArray(arr)
 end
 
 -- Parallel-arrays decompositions. UE4SS 3.0.1 marshals TArray<FStruct> from

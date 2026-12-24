@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0 - 2026-12-24
+
+- Add Free Practice from Home and mode selection, with matchmaking from
+  the arena, solo play and experimental two-player sessions.
+- Configure up to six bots, reactive returns, timed movement and skills,
+  Core launches, maps, levels, awakenings and Overtime.
+- Use Start and Retry to repeat a drill. Customize shortcuts in Controls.
+- Save lineups offline and exchange snapshots by code. Sharing requires
+  the matching OSPlus server update.
+- Reduce background work for chat and language checks during regular matches,
+  including when chat is closed.
+- Prepare striker effects and Practice menu options ahead of time for
+  smoother play.
+- Keep Enter in native direct messages and show equipped emotes while
+  the rest of the collection loads.
+
+[English and Brazilian Portuguese patch notes](docs/releases/0.5.0-patch-notes.md) · [Candidate checks](docs/releases/0.5.0-candidate.md)
+
 ## 0.4.1 - 2026-09-05
 
 - Add a small, non-blocking update notice above the Home Hub's queue selector,

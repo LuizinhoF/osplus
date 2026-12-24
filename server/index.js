@@ -6,7 +6,7 @@
  *   1. WebSocket chat/ping fanout — room-scoped, ephemeral, no persistence.
  *      Rooms vanish on process restart by design.
  *
- *   2. REST API (`/api/*`) for per-install profile rows + auth tokens. Backed
+ *   2. REST API (`/api/*`) for profiles, auth and shared practice setups. Backed
  *      by `data/osplus.sqlite3` via the persistence module in `server/api/`.
  *      Boundary discipline: only `api.handleHttp(req, res)` is called from
  *      this file; the DB instance is owned by that module.
@@ -228,7 +228,7 @@ function removeFromRoom(ws) {
 
 // === Persistence (REST /api/*) ================================================
 
-const api = createApi({ dataDir: DATA_DIR, log });
+const api = createApi({ dataDir: DATA_DIR, log, trustProxy: TRUST_PROXY });
 const updates = createUpdates({
   log,
   repo: RELEASE_REPO,

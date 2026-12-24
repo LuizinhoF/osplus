@@ -21,6 +21,18 @@ Linux / Steam Deck users must also set this Omega Strikers Steam Launch Option:
 WINEDLLOVERRIDES="dwmapi=n,b" %command%
 ```
 
+## Free Practice
+
+Choose **Free Practice** at Home, including while queued. **Find match**
+starts a real search from the arena. The original **Practice** mode remains
+available. For a first drill, open **Set up → Drills → Read the angle**,
+place an opponent, press **Start** and pass them the Core. **Retry** repeats
+the setup. Open **Saved setups** to keep a lineup or preview a shared code.
+
+See the [English and Brazilian Portuguese notes](docs/releases/0.5.0-patch-notes.md)
+for the experimental two-player mode and upgrade steps.
+See [Free Practice controls and sharing](docs/features/party-practice.md) for setup codes and what gets shared.
+
 ## In-match chat
 
 Press `Enter` during a match to open chat. The selected recipient appears

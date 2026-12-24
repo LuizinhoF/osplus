@@ -51,37 +51,44 @@ The updater downloads the latest `OSPlus.zip`, extracts it to a temporary
 folder, and reruns the installer. The install scripts remain idempotent and are
 the only code path that writes into the game folder.
 
-## Maintainer release flow
+## Preparing a combined build
 
-Prerequisites:
+From 0.5.0 the package includes Free Practice. Close the game and both
+helpers before installing. Start with a fresh install or stock 0.4.1.
+Restore any private Practice build with its own uninstaller first. Keep
+the extracted archive for later removal. Linux and Steam Deck use Python 3.
 
-- The game is closed.
-- The UE content has been cooked.
-- `ue-assets/package_logicmod.ps1` has produced `OSPlus.pak`.
-- The working tree is clean on `main`.
-- `GH_TOKEN` or `GITHUB_TOKEN` is set to a token that can create releases in
-  `LuizinhoF/osplus`.
-
-Release:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\release\publish_github_release.ps1
-```
-
-The script reads `dist/version.json`, builds `dist/OSPlus.zip`, verifies that
-the archive's root manifest matches the release/tag version, creates tag
-`v<version>`, and uploads the zip.
-
-Add `-NotesPath .\path\to\release-notes.md` to supply nonempty UTF-8 Markdown
-notes, including English and Portuguese sections. The script validates the file
-before publishing and preserves its text when creating the release. Without
-this option it uses the default description; reusing an existing release does
-not overwrite that release's notes.
-
-If the zip has already been built and verified:
+Build into a new directory to preserve the previous release. Use a
+standalone base pak from UE 5.1.0 and the reviewed, extracted schema 20
+Practice bundle. Its manifest identifies the cooked assets and shared
+OSPlus executable. The shipping Lua entry point omits the private F6
+binding. Supply the release transport separately. The 0.5.0 input hashes
+and pre-publication checks are in the [candidate record](../releases/0.5.0-candidate.md).
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\release\publish_github_release.ps1 -SkipBuild
+.\build_dist.ps1 -PakPath $pak -PracticeBundle $bundle -TransportPath $transport -OutputDirectory $newDirectory
+$zip = Join-Path $newDirectory OSPlus.zip
+python -B tools/test/public_release_archive.py $zip $bundle $pak $transport
 ```
 
-Do not publish a release until the normal release checklist smoke test passes.
+Check the exit codes. Record the printed SHA-256 with the archive. Run
+the installer fixtures and in-game smoke tests on that same build.
+Building and inspecting the ZIP never require closing the game.
+
+## Publishing a verified build
+
+After approval, use a clean `main` checkout containing the tested source,
+with `GH_TOKEN` or `GITHUB_TOKEN` set. Use the recorded checksum as
+`$reviewedSha256`. The publisher checks the filename, checksum, version,
+channel, required Practice files and UTF-8 notes before contacting GitHub.
+
+```powershell
+.\tools\release\publish_github_release.ps1 -SkipBuild -ArchivePath $zip -ArchiveSha256 $reviewedSha256 -NotesPath .\docs\releases\0.5.0-patch-notes.md
+```
+
+The publisher creates the `v<version>` release and uploads `OSPlus.zip`.
+Without an archive override, `-SkipBuild` uses `dist/OSPlus.zip`. Omitting
+`-SkipBuild` rebuilds from the default inputs under `.codex-work/packaged`.
+An existing release keeps its notes and its same-name asset can be
+replaced. Check remote state before retrying. Verify the public tag,
+target commit, notes, asset and downloaded hash after publication.

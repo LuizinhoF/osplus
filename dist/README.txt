@@ -2,11 +2,28 @@
  OSPlus - Omega Strikers Mod Platform
 =====================================
 
-OSPlus is a community mod platform for Omega Strikers. This package includes
-in-match text chat shared between OSPlus users in the same match. When a newer
-stable OSPlus release is available, the Home Hub also shows a small,
-non-blocking update notice above the Competitive selector.
+OSPlus adds Free Practice, in-match chat and emote controls to Omega Strikers.
+Close the game and wait for OSPlus to exit before installing or updating.
+If you previously installed a private Practice add-on, use the add-on's
+uninstaller first. Keep your saved setups and other local data.
 
+FREE PRACTICE
+-------------
+
+  1. Select Free Practice at Home. You can enter while in queue.
+  2. Use your portrait for your striker and Set up to edit the field.
+  3. Try Drills or add a bot. Start remembers the setup. Retry repeats it.
+  4. Set up > Saved setups lets you save or load a lineup. Sharing needs the
+     OSPlus service. Confirm Share to send a snapshot. Anyone with the
+     code can see it, including your player name and the bot names.
+     Local deletion does not take down an online snapshot.
+  5. Paste a code into search to preview it. Save copy keeps it offline.
+     To load the lineup, switch to the map shown in the preview first.
+  6. For experimental two-player sessions, use the same version and form
+     a party before the leader opens Free Practice. The guest joins
+     automatically. Find match starts a real matchmaking search.
+  7. Bots support single-press abilities. Some map hazards continue
+     through Retry. Check the message above the field when setting up.
 
 INSTALL - WINDOWS
 -----------------
@@ -19,15 +36,16 @@ The installer auto-detects your Steam install of Omega Strikers and
 deploys everything you need (UE4SS + the mod). If auto-detection fails,
 it'll ask you to paste your game path.
 
-If you already have UE4SS installed, the installer leaves it alone and
-just adds OSPlus on top.
-
-If you have an older "OmegaStrikersTest" install from a previous build,
-this installer migrates it automatically.
+This build supports a fresh install or an update from the official
+OSPlus 0.4.1 package. If the installer reports a file conflict, keep
+the message. Restore modified files from the original package before
+retrying. Use the matching uninstaller for older builds.
 
 
 INSTALL - LINUX / STEAM DECK
 ----------------------------
+
+  Requires Python 3.8 or newer.
 
   1. Extract this zip somewhere
   2. Open a terminal in the extracted folder
@@ -105,7 +123,8 @@ Chat not appearing?
   - Restart the game
 
 Game won't launch / crashes on startup?
-  - Some antivirus software flags UE4SS.dll. Add Win64\ to your exclusions.
+  - Check whether your security software blocked a file. Verify that
+    you downloaded OSPlus.zip from the official release page.
   - Make sure Visual C++ Redistributable 2015-2022 (x64) is installed:
       https://aka.ms/vs/17/release/vc_redist.x64.exe
 
@@ -130,19 +149,10 @@ Linux / Steam Deck:
 
     bash uninstall.sh
 
-The uninstaller removes OSPlus files, removes the "OSPlus : 1" mods.txt
-entry, and stops the sidecar if it is running. It asks before removing
-UE4SS, because another mod may be using the same UE4SS install. It also
-asks before deleting local OSPlus logs/config/token.
-
-Manual uninstall is still:
-  1. Delete: <game>\Binaries\Win64\Mods\OSPlus\
-  2. Delete: <game>\OmegaStrikers\Content\Paks\LogicMods\OSPlus.pak
-  3. Remove the "OSPlus : 1" line from:
-     <game>\Binaries\Win64\Mods\mods.txt
-
-Manual UE4SS removal, if no other UE4SS mods use it:
-  dwmapi.dll, UE4SS.dll, UE4SS-settings.ini, UE4SS-LICENSE.txt, Mods\, ue4ss\
+Close Omega Strikers and let both helpers exit first. Run the uninstaller
+from the version you installed. It removes OSPlus and Free Practice
+together. Keep UE4SS if another mod uses it. Keep local data to preserve
+your saved setups, shortcuts and account token.
 
 
 UPDATE
@@ -169,8 +179,8 @@ Linux / Steam Deck:
     bash update.sh
 
 The updater downloads the latest OSPlus.zip from GitHub Releases and runs the
-normal installer again. The installer is safe to rerun over an existing OSPlus
-install.
+normal installer again. Close the game before updating. Keep a copy of
+this package for removal.
 
 
 CREDITS

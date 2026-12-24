@@ -43,6 +43,7 @@ function startSidecar() {
       if (name === "path") return path;
       if (name === "ws") return Socket;
       if (name === "./profile") return { createProfileClient: () => ({ handleProfileUpsert: async () => {} }) };
+      if (name === "./setup_sharing") return { createSetupSharing: () => ({ shutdown() {} }) };
       if (name === "./update") return { createUpdateClient: () => ({ check: async () => {}, handleUpdateCheck: async () => {} }) };
       throw new Error(`Unexpected dependency: ${name}`);
     },

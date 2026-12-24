@@ -6,6 +6,7 @@ echo "           OSPlus - Uninstaller"
 echo "======================================"
 echo
 
+THIS_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 GAME_DIR_NAME="OmegaStrikers"
 GAME_PATH="${1:-}"
 GAME_APPID=""
@@ -112,6 +113,17 @@ ok "Found Omega Strikers at:"
 echo "     $GAME_PATH"
 echo
 
+if [[ -e "$THIS_DIR/practice" || -e "$MODS_DIR/OSPlusPartyPractice/.osplus-public.json" ]] ||
+    grep -Eq '"version"[[:space:]]*:[[:space:]]*"([1-9][0-9]*\.|0\.([5-9]|[1-9][0-9]+)\.)' "$THIS_DIR/version.json"; then
+    [[ -f "$THIS_DIR/practice.py" && -d "$THIS_DIR/practice" ]] || die "Use the complete OSPlus package to uninstall Free Practice."
+    command -v python3 >/dev/null || die "Python 3 is required to uninstall Free Practice."
+    read -r -p "Remove unmodified UE4SS files too? Choose yes only if no other mods use them. [y/N] " purge_ue4ss || purge_ue4ss=N
+    case "$purge_ue4ss" in
+        y|Y|yes|YES) python3 -I -B "$THIS_DIR/practice.py" uninstall --game "$GAME_PATH" --remove-runtime ;;
+        *) python3 -I -B "$THIS_DIR/practice.py" uninstall --game "$GAME_PATH" ;;
+    esac
+else
+[[ ! -e "$MODS_DIR/OSPlusPartyPractice" ]] || die "Restore Free Practice before uninstalling the base mod."
 echo "Stopping OSPlus sidecar if it is running..."
 pkill -f 'OSPlus\.exe|OmegaStrikersChat\.exe' >/dev/null 2>&1 || true
 
@@ -138,12 +150,13 @@ case "${purge_ue4ss:-N}" in
         ok "UE4SS left installed"
         ;;
 esac
+fi
 
 if [[ -n "$GAME_APPID" ]]; then
     local_data_guess="$(dirname -- "$GAME_PATH")/../compatdata/$GAME_APPID/pfx/drive_c/users/steamuser/AppData/Local/OSPlus"
     if [[ -d "$local_data_guess" ]]; then
         echo
-        read -r -p "Remove local OSPlus logs/config/token too? Reinstalling will create a new token. [y/N] " purge_data
+        read -r -p "Remove all local OSPlus data, including saved setups, shortcuts and token? [y/N] " purge_data
         case "${purge_data:-N}" in
             y|Y|yes|YES)
                 rm -rf "$local_data_guess"

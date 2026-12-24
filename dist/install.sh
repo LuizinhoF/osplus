@@ -121,6 +121,12 @@ ok "Found Omega Strikers at:"
 echo "     $GAME_PATH"
 echo
 
+if [[ -e "$THIS_DIR/practice" ]] || grep -Eq '"version"[[:space:]]*:[[:space:]]*"([1-9][0-9]*\.|0\.([5-9]|[1-9][0-9]+)\.)' "$VERSION_SRC"; then
+    [[ -f "$THIS_DIR/practice.py" && -d "$THIS_DIR/practice" ]] || die "Incomplete OSPlus package. Extract the entire ZIP before installing."
+    command -v python3 >/dev/null || die "Python 3 is required for Free Practice."
+    python3 -I -B "$THIS_DIR/practice.py" install --game "$GAME_PATH"
+else
+[[ ! -e "$MODS_DIR/OSPlusPartyPractice" ]] || die "Restore Free Practice before installing an earlier OSPlus build."
 echo "[migrate] Cleaning old OSPlus prototype artifacts if present..."
 rm -rf "$MODS_DIR/OmegaStrikersTest"
 rm -f "$PAK_DIR/OmegaStrikersMod.pak"
@@ -174,6 +180,7 @@ ok "OSPlus enabled"
 
 echo "  [6/6] Recording installed version..."
 cp -f "$VERSION_SRC" "$MOD_DIR/version.json"
+fi
 
 echo
 echo "======================================"

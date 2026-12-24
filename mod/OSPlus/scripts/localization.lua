@@ -1,6 +1,7 @@
 local cfg = require("config")
 local json = require("json")
 local log = require("log")
+local UEHelpers = require("UEHelpers")
 
 local M = {}
 
@@ -85,7 +86,16 @@ end
 
 local function readGameInstanceLocaleRaw()
     local gi = nil
-    pcall(function() gi = FindFirstOf("PMGameInstance") end)
+    -- Follow the live viewport instead of scanning the global UObject array on
+    -- every language recovery poll. Do not retain a game instance across travel.
+    -- UGameViewportClient.GameInstance is reflected in the shipping build.
+    pcall(function()
+        local viewport = UEHelpers.GetGameViewportClient()
+        if viewport and viewport:IsValid() then
+            local current = viewport.GameInstance
+            if current and current:IsValid() then gi = current end
+        end
+    end)
     if not gi then return nil, nil end
 
     local raw = nil
@@ -198,6 +208,8 @@ local function tryLoadJson(relativePath)
     return nil, nil
 end
 
+local pendingEmoteCatalog, pendingEmotePath
+
 local function loadData()
     if loaded then return end
     loaded = true
@@ -205,6 +217,9 @@ local function loadData()
     local catalog, catalogPath = tryLoadJson(cfg.EMOTE_CATALOG_FILE)
     if catalog then
         M.configureFromCatalog(catalog, catalogPath)
+        -- The emote tab also needs these entries. Transfer them on demand
+        -- instead of decoding the entire file again on its first click.
+        pendingEmoteCatalog, pendingEmotePath = catalog, catalogPath
     end
 
     for _, relativePath in ipairs(cfg.LOCALIZATION_FILES or {}) do
@@ -219,6 +234,13 @@ local function loadData()
     if #loadedPaths > 0 then
         log.log(string.format("%s loaded data from %s", PREFIX, table.concat(loadedPaths, ", ")))
     end
+end
+
+function M.takeEmoteCatalog()
+    loadData()
+    local catalog, path = pendingEmoteCatalog, pendingEmotePath
+    pendingEmoteCatalog, pendingEmotePath = nil, nil
+    return catalog, path
 end
 
 function M.refreshFromGame(emit, opts)
