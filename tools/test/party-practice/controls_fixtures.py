@@ -209,7 +209,8 @@ CASES = {
       function GS.PlayerArray:GetArrayNum()reads=reads+1;return #self end
       local rows=c:snapshot().roster
       assert(reads==1 and rows[1].canEdit and rows[2].canEdit and rows[3].canEdit)
-      local _,_,_,_,ps,controller,pawn=c:resolveTarget(rows[3].token)
+      local _,_,_,_,ps,controller,pawn,role,revision=c:resolveTarget(rows[3].token)
+      assert(role==ROLE and revision==REVISION)
       assert(reads==2 and ps==BPS and controller==BOT and pawn==BPAWN)
       GS.PlayerArray[3]=nil
       failed(function()c:resolveTarget(rows[3].token)end)

@@ -2401,6 +2401,21 @@ function M.setupSnapshot()
     return snapshot
 end
 function M.setupGeneration() return M.ensureControls().generation..":"..(entry.botSpawnGeneration or 0) end
+-- A bot sequence may run outside Retry, on an ability or movement event.
+-- Share static reflection lookups only until this dispatch unwinds.
+function M.runBotEvent(dispatch)
+    if arenaServices.retryLookups then return pcall(dispatch)end
+    local started=os.clock()
+    arenaServices.retryLookups={}
+    local ok,why=pcall(dispatch)
+    arenaServices.retryLookups=nil
+    local now=os.clock()
+    if now-started>=0.05 and entry and now>=(entry.nextSlowBotLog or 0)then
+        entry.nextSlowBotLog=now+1
+        log(string.format("PERF bot_event work_ms=%.2f completed=%s",(now-started)*1000,tostring(ok)))
+    end
+    return ok,why
+end
 function M.ensureBotRules()
     assert(botRulesFactory,"Bot rule controls are not included in this build")
     local world,pc,_,_,role=M.controlContext()
@@ -2409,7 +2424,7 @@ function M.ensureBotRules()
     local scope=state.revision..":"..world:GetAddress()..":"..pc:GetAddress()..":"..party.key
     if not botRules or botRulesScope~=scope then
         if botRules then botRules:stop("Practice scope changed")end
-        botRules=botRulesFactory.new({context=M.controlContext,controls=M.currentControls,valid=valid,loadClass=loadAsset,
+        botRules=botRulesFactory.new({context=M.controlContext,controls=M.currentControls,valid=valid,loadClass=loadAsset,runEvent=M.runBotEvent,
             instance=gi,partyIdentity=function()return assert(party and party.key,"Native party is unavailable")end,log=log})
         botRulesScope=scope
     end
@@ -2420,8 +2435,8 @@ end
 function M.currentControls()
     return controls or M.ensureControls()
 end
-function M.botRuleGeneration()
-    return (botRules and botRules.generation or 0)..":"..M.setupGeneration()
+function M.botRuleGeneration(rosterGeneration)
+    return (botRules and botRules.generation or 0)..":"..(rosterGeneration or M.setupGeneration())
 end
 -- Use identical defaults on capture and restore. A partially populated
 -- editor row must round-trip without creating an artificial unsaved edit.
@@ -2480,7 +2495,7 @@ function M.captureScenarioRules(starting)
     return specs,needsCore
 end
 function M.restoreScenarioRules(specs,arm)
-    M.ensureBotRules():restoreRules(specs,arm)
+    local _,generation=M.ensureBotRules():restoreRules(specs,arm)
     local settings,points={},{}
     for _,spec in ipairs(specs)do
         local row=M.scenarioRuleSettings(spec)
@@ -2490,7 +2505,7 @@ function M.restoreScenarioRules(specs,arm)
         if spec.point then points[spec.bot_token]={x=spec.point.x,y=spec.point.y,z=spec.point.z}end
     end
     entry.botRuleSettings,entry.botRulePoints,entry.botRuleErrors=settings,points,nil
-    return true
+    return true,generation
 end
 function M.setupHeld()
     if savedSetup.runtime then
@@ -2577,6 +2592,7 @@ function M.ensureScenario()
                 return H.GetKismetSystemLibrary():GetFrameCount(),H.GetGameplayStatics():GetRealTimeSeconds(w)
             end,
             setupPauseChanged=practiceUI and practiceUI.setupPauseChanged,
+            layoutCheckpoint=M.layoutCheckpoint,
             partyKey=function()return assert(party and party.key,"Native party is unavailable")end,
             captureRules=M.captureScenarioRules,coreFloor=M.coreFloor,
             validateRetryRules=function(specs)return M.ensureBotRules():validateStart(specs,true)end,
@@ -2589,7 +2605,8 @@ function M.ensureScenario()
                 if goals and goals.status=="ready" and goals.world==entry.world then return goals.actors end
             end,
             stopRules=function(reason)if botRules then botRules:stopRules(reason)end end,
-            restoreRules=M.restoreScenarioRules,
+            restoreRules=M.restoreScenarioRules,retryPhase=M.retryPhase,
+            armRetryRules=function(specs,generation)return M.ensureBotRules():armRestoredRules(specs,generation)end,
             startManualRules=function()return not botRules or botRules:runManualRules()end,
             drumPhase=function(...)assert(parity,"Practice presentation is unavailable");return parity.scenarioDrumPhase(...)end,
             log=log})
@@ -2677,7 +2694,7 @@ function M.scenarioAction(kind,revision,forStart)
         if retry then
             t.maxPassMs=math.max(t.maxPassMs or 0,t.lastMs)
             if invoked and ok and saved.retrying then
-                t.pending={started=started,work=t.lastMs,peak=t.lastMs,passes=1}
+                t.pending={started=started,work=t.lastMs,peak=t.lastMs,passes=1,slowest="preflight",stepMs=t.lastMs}
             end
         end
         metrics[metric]=t
@@ -2687,6 +2704,17 @@ function M.scenarioAction(kind,revision,forStart)
     if retry and not saved.retrying and practiceUI and practiceUI.feedback then practiceUI.feedback("reset",revision) end
     return true
 end
+-- Attribute the longest operation without doing file I/O between steps.
+function M.retryPhase(nextPhase)
+    local pass=arenaServices.retryLookups
+    local pending=pass and pass.pending
+    if not pending then return end
+    local now=os.clock()
+    local ms=(now-pass.since)*1000
+    if ms>pending.stepMs then pending.stepMs,pending.slowest=ms,pass.phase end
+    if pass.phase=="manual" then pending.manualMs=ms end
+    pass.since,pass.phase=now,nextPhase
+end
 function M.progressRetry()
     local saved=savedSetup.runtime
     if not saved or not saved.retrying then return end
@@ -2695,7 +2723,7 @@ function M.progressRetry()
     local t=metrics and metrics.retry
     local pending=t and t.pending
     -- Only static lookups can be reused, and only within this one pass.
-    arenaServices.retryLookups={}
+    arenaServices.retryLookups={pending=pending,since=started,phase="admit"}
     local ok,done=pcall(function()
         assert(owner and owner.stage=="active" and owner.role=="host" and not assignedTravel
             and not owner.nativeJoinObserved and not owner.menuExitRequested and not owner.mapSelection
@@ -2703,6 +2731,7 @@ function M.progressRetry()
             and not owner.botSpawn and not owner.botRemoval and not M.queueChanging(),"Practice changed during Retry")
         return saved:progressRetry()
     end)
+    M.retryPhase(nil)
     arenaServices.retryLookups=nil
     if not ok then
         if saved.retrying then pcall(saved.invalidate,saved,"Practice changed during Retry")end
@@ -2722,11 +2751,14 @@ function M.progressRetry()
         if not ok or done then
             t.pending=nil
             if not ok then t.failed=t.failed+1 end
-            log(string.format("PERF retry passes=%d work_ms=%.2f max_pass_ms=%.2f elapsed_ms=%.2f completed=%s",
-                pending.passes,pending.work,pending.peak,(now-pending.started)*1000,tostring(ok)))
+            log(string.format("PERF retry passes=%d work_ms=%.2f max_pass_ms=%.2f elapsed_ms=%.2f completed=%s"
+                .." slowest_step=%s step_ms=%.2f final_pass_ms=%.2f manual_ms=%.2f",
+                pending.passes,pending.work,pending.peak,(now-pending.started)*1000,tostring(ok),
+                pending.slowest,pending.stepMs,ms,pending.manualMs or 0))
         end
     end
     if ok and done and practiceUI and practiceUI.feedback then pcall(practiceUI.feedback,"reset",revision) end
+    return ok and done
 end
 function M.scenarioFailure(revision)
     local failure=entry and entry.scenarioFailure
@@ -2756,6 +2788,7 @@ function M.placeScene(kind,token,point,revision)
         "Only the current Practice host can arrange the paused arena")
     assert(kind==12 or kind==13,"Unsupported arena placement")
     local result=M.ensureScenario():placeScene(kind,token,point)
+    if result and kind==12 then M.layoutPosition(token,point) end
     entry.botSpawnGeneration=(entry.botSpawnGeneration or 0)+1
     if result and practiceUI and practiceUI.feedback then practiceUI.feedback("place",revision) end
     return result
@@ -2937,6 +2970,7 @@ function M.botRuleAction(kind,token,rule,revision)
         return result
     elseif kind==4 then
         runtime:place(token,{x=rule.x,y=rule.y,z=rule.z},snapshot.pawn and snapshot.pawn:K2_GetActorRotation().Yaw or 0)
+        M.layoutPosition(token,rule)
         if savedSetup.runtime then savedSetup.runtime:noteSetupEdit("position",token)end
         if practiceUI and practiceUI.feedback then practiceUI.feedback("place",revision) end
         return
@@ -3083,6 +3117,8 @@ function M.setupAction(action,token,value,revision)
     end
     if action==1 then
         local r=adapter:setLevel(token,value)
+        local row=entry.savedLayout and entry.savedLayout.bots[token]
+        if row and r and r.changed then row.levelEdited=r.level~=row.level end
         if r and r.changed and savedSetup.runtime then savedSetup.runtime:noteSetupEdit("level",token,r.rawProgression)end
         return r
     elseif action==2 then return adapter:resetCooldowns()
@@ -3734,6 +3770,9 @@ function M.chooseBotAwakening(token,id,equipped,revision)
     local adapter=botLayoutContext(revision)
     assert(type(equipped)=="boolean" and type(id)=="string","Invalid bot awakening request")
     local ids=adapter:botAwakeningIds(token)
+    local saved=entry.savedLayout and entry.savedLayout.bots[token]
+    -- Older files leave the current loadout intact.
+    if saved and not saved.awakenings then saved.awakenings={table.unpack(ids)} end
     local found
     for i,current in ipairs(ids) do if current==id then found=i;break end end
     if found and not equipped then table.remove(ids,found)
@@ -3741,6 +3780,7 @@ function M.chooseBotAwakening(token,id,equipped,revision)
     elseif not found then adapter:validateBotAwakenings({id});return true
     else return true end
     adapter:setBotAwakenings(token,ids)
+    if saved then saved.powersEdited=not sameAwakeningPaths(saved.awakenings,ids) end
     -- Size and range can change without replacing the pawn. Republish the
     -- preview now. Start validates again before arming any actual observers.
     local settings=entry.botRuleSettings and entry.botRuleSettings[token]
@@ -3755,7 +3795,7 @@ function M.chooseBotAwakening(token,id,equipped,revision)
     end
     return true
 end
-local function captureLayoutRows(adapter,roster,bots)
+local function captureLayoutRows(adapter,roster,bots,assignments)
     local result={}
     for _,row in ipairs(roster) do
         if row.isBot then
@@ -3776,6 +3816,7 @@ local function captureLayoutRows(adapter,roster,bots)
                 match.layout=item
             else
                 assert(require("practice_presets").validateBot(item),"Invalid Practice bot setup")
+                if assignments then assignments[#assignments+1]={token=row.token,row=item} end
             end
             result[#result+1]=item
         end
@@ -3783,12 +3824,71 @@ local function captureLayoutRows(adapter,roster,bots)
     assert(not bots or #result==#bots,"Practice bot roster changed")
     return result
 end
+-- A saved file and the Retry checkpoint have independent lifetimes. Keep
+-- detached editor values on the session so rebuilding the HUD loses neither.
+-- Ordinary movement and XP must never count as edits to the saved lineup.
+function M.rememberLayout(id,map,core,assignments)
+    local saved={id=id,map=map,core=core,bots={},count=#assignments}
+    for _,item in ipairs(assignments)do
+        local row=item.row
+        saved.bots[item.token]={characterId=row.characterId,name=row.name,team=row.team,
+            level=row.level,x=row.point.x,y=row.point.y,awakenings=row.awakenings,
+            settings=botRecipe(item.token)}
+    end
+    entry.savedLayout=saved
+end
+function M.forgetLayout(id)
+    if entry.savedLayout and (not id or id==entry.savedLayout.id) then entry.savedLayout=nil end
+end
+function M.layoutPosition(token,point)
+    local row=entry.savedLayout and entry.savedLayout.bots[token]
+    if row then row.moved=math.abs(row.x-point.x)>1 or math.abs(row.y-point.y)>1 end
+end
+function M.layoutCheckpoint(restoring)
+    if not entry or not entry.savedLayout then return end
+    for _,row in pairs(entry.savedLayout.bots)do
+        if restoring then
+            row.moved,row.levelEdited=row.retryMoved,row.retryLevel
+        else
+            row.retryMoved,row.retryLevel=row.moved,row.levelEdited
+        end
+    end
+end
+function M.layoutChanged(map,core,roster)
+    local saved=entry.savedLayout
+    if not saved or saved.map~=map then return true end
+    -- Only the bounded portable recipe and launch, never execution cursors,
+    -- actors, status messages, Retry mode or the library's preview selection.
+    local function same(a,b)
+        if a==b then return true end
+        if type(a)~="table" or type(b)~="table" then return false end
+        for k,v in pairs(a)do if not same(v,b[k])then return false end end
+        for k in pairs(b)do if a[k]==nil then return false end end
+        return true
+    end
+    if not same(core,saved.core)then return true end
+    local count=0
+    for _,row in ipairs(roster)do
+        if row.isBot then
+            count=count+1
+            local old=saved.bots[row.token]
+            if not old or old.characterId~=row.characterId or old.team~=row.team or old.name~=row.customName
+                or old.levelEdited or old.moved or old.powersEdited
+                or not same(old.settings,botRecipe(row.token))then return true end
+        end
+    end
+    return count~=saved.count
+end
 function M.beginBotLayout(revision)
     botLayoutContext(revision)
     return M.ensureScenario():beginBotLayout()
 end
 function M.captureBotLayout(revision)
-    return captureLayoutRows(botLayoutContext(revision))
+    -- Bind tokens in the same pass as the captured file. Roster ordering
+    -- can change, and tokens must never enter the portable data.
+    local adapter,roster=botLayoutContext(revision)
+    local assignments={}
+    return captureLayoutRows(adapter,roster,nil,assignments),assignments
 end
 local function checkedLayoutPlacement(row,pawn)
     assert(require("practice_presets").validateBot(row),"Invalid Practice bot setup")
@@ -5627,6 +5727,7 @@ function M.init(ui)
             setupAction=M.setupAction,swapTeam=M.swapTeam,chooseBotCharacter=M.chooseBotCharacter,
             prepareBotSpawn=M.prepareBotSpawn,spawnBot=M.spawnBot,cancelBotSpawn=M.cancelBotSpawn,
             beginBotLayout=M.beginBotLayout,captureBotLayout=M.captureBotLayout,validateBotLayout=M.validateBotLayout,
+            rememberLayout=M.rememberLayout,forgetLayout=M.forgetLayout,layoutChanged=M.layoutChanged,
             removeLayoutBot=M.removeLayoutBot,spawnLayoutBot=M.spawnLayoutBot,applyLayoutBot=M.applyLayoutBot,finishBotLayout=M.finishBotLayout,
             botRuleSnapshot=botRulesFactory and M.botRuleSnapshot or nil,
             botRuleAction=botRulesFactory and M.botRuleAction or nil,botRuleGeneration=M.botRuleGeneration,
@@ -5877,9 +5978,12 @@ function M.init(ui)
     LoopInGameThreadWithDelay(30, function()
         local now = os.clock()
         -- Retry progresses even between maintenance ticks and without UI input.
-        if savedSetup.runtime and savedSetup.runtime.retrying then M.progressRetry() end
+        local resumed=savedSetup.runtime and savedSetup.runtime.retrying and M.progressRetry()
         if not entry and queue and queue.takeHomeIntent and queue.takeHomeIntent() then nextMaintenance = 0 end
         if now < nextMaintenance and nextMaintenance - now <= 0.5 then
+            -- setupPauseChanged already restored input. Leave the pane's
+            -- pending refresh for the next tick after the opening bot action.
+            if resumed then return end
             if not practiceUI or not entry or entry.stage ~= "active" or assignedTravel
                 or entry.nativeJoinObserved or entry.menuExitRequested or entry.mapSelection
                 or entry.visualPending or entry.characterSelection or #pendingOrder > 0 then return end

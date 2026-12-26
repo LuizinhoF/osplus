@@ -30,8 +30,8 @@ function M.new(d)
     local engine,scope,inEvent,drainChanges,drainEvent,nestedEvent
     local function same(a,b)return d.valid(a)and d.valid(b)and key(a)==key(b)end
     local function live(o,w)return d.valid(o)and not o:IsActorBeingDestroyed()and same(o:GetWorld(),w)end
-    local function current()
-        local w,pc,gm,gs,role,revision=d.context()
+    local function current(w,pc,gm,gs,role,revision)
+        if role==nil then w,pc,gm,gs,role,revision=d.context()end
         assert(role=="host"and pc:HasAuthority()and gs:HasAuthority()and gm:HasAuthority()
             and pc:IsLocalController()and pc:IsInPracticeGameMode()and gs.CurrentMatchPhase==5
             and live(pc,w)and live(gs,w)and live(gm,w)and d.valid(w.NetDriver)
@@ -50,8 +50,10 @@ function M.new(d)
                 assert(pending.token~=token,"Practice participant changed")
             end
         end
-        local _,w,pc,_,gs=current()
-        local rw,_,_,_,ps,owner,pawn=d.controls():resolveTarget(token)
+        -- resolveTarget already admits the live host. Check our scope on
+        -- that same observation, never cache a target across a dispatch.
+        local rw,rpc,gm,rgs,ps,owner,pawn,role,revision=d.controls():resolveTarget(token)
+        local _,w,pc,_,gs=current(rw,rpc,gm,rgs,role,revision)
         assert(same(rw,w)and live(ps,w)and live(owner,w)and live(pawn,w)
             and same(ps:GetPawn(),pawn)and same(pawn.PlayerState,ps)and same(pawn:GetController(),owner)
             and same(owner.PlayerState,ps)and same(ps:GetOwner(),owner),"Practice bot participant changed")
@@ -90,8 +92,9 @@ function M.new(d)
         self.watch[ps:GetAddress()]={token=token,ps=r.ps,identity=r.identity,bot=r.bot}
         return r
     end
-    local function helperFor(token,expected)
-        local w,pc,_,ps,_,pawn=native(token)
+    -- Use a just-checked owner for an immediate helper lookup. Never reuse
+    -- this set of objects after a cast, callback or change of frame.
+    local function resolveHelper(token,expected,w,pc,ps,pawn)
         assert(ps:IsABot()and pawn:IsBotControlled()and (not expected or key(pawn)==expected),"Practice bot was replaced")
         local saved=self.helpers[token]
         assert(not inEvent or (saved and saved.pawn==key(pawn)),"Bot rule helper is not prepared for this pawn")
@@ -145,6 +148,10 @@ function M.new(d)
             error(why)
         end
         return actor
+    end
+    local function helperFor(token,expected)
+        local w,pc,_,ps,_,pawn=native(token)
+        return resolveHelper(token,expected,w,pc,ps,pawn)
     end
     local function checked(token,expected)
         local w,pc,gs,ps,owner,pawn=native(token)
@@ -368,8 +375,8 @@ function M.new(d)
             return {identity=key(core),ready=true,position=vector(core:K2_GetActorLocation()),core=true}
         end,
         execute=function(command,bot,aim)
-            checked(command.bot_token,bot)
-            local actor=helperFor(command.bot_token,bot.identity)
+            local w,pc,_,ps,_,pawn=checked(command.bot_token,bot)
+            local actor=resolveHelper(command.bot_token,bot.identity,w,pc,ps,pawn)
             local target
             if command.target_kind=="participant"then
                 local _,_,_,_,_,pawn=checked(command.target_token,aim);target=pawn
@@ -401,12 +408,12 @@ function M.new(d)
             return accepted,accepted and "Action accepted"or "Action rejected: cooldown, targeting or current ability state"
         end,
         startMove=function(command,bot,ctx,generation,callback)
-            local w,pc,_,_,_,pawn=checked(command.bot_token,bot)
+            local w,pc,_,ps,_,pawn=checked(command.bot_token,bot)
             local p=command.point
             for _,axis in ipairs({"x","y","z"})do assert(finite(p[axis],-20000,20000),"Movement destination is outside the arena")end
             local movement=pawn.CharacterMovement
             assert(d.valid(movement)and same(movement:GetOwner(),pawn),"Bot movement component changed")
-            local actor=helperFor(command.bot_token,bot.identity)
+            local actor=resolveHelper(command.bot_token,bot.identity,w,pc,ps,pawn)
             local saved=self.helpers[command.bot_token]
             local id=saved.identity..":move:"..generation
             self.moves[id]={token=command.bot_token,path=saved.path,helper=saved.identity,epoch=saved.epoch,
@@ -628,6 +635,21 @@ function M.new(d)
         end
         return true,false
     end
+    local function armGroup(specs)
+        for _,spec in ipairs(specs)do
+            local accepted,reason=self:arm(spec.bot_token)
+            assert(accepted,reason or "Saved bot rule could not be armed")
+        end
+    end
+    function self:armRestoredRules(specs,generation)
+        drainChanges();current()
+        -- The paused preparation pass must still own this complete group.
+        -- Every arm resolves its live bot and targets again on this frame.
+        assert(generation==self.generation,"Bot instructions changed during Retry")
+        local ok,why=pcall(armGroup,specs)
+        if not ok then engine:invalidate("Scenario rules could not be armed");error(why)end
+        return true
+    end
     function self:restoreRules(specs,arm)
         drainChanges();current()
         local ok,why=pcall(function()
@@ -644,12 +666,7 @@ function M.new(d)
                 prepared[spec.bot_token],capabilities[spec.bot_token]=prepare(spec,identity)
             end)
             self.rangePrepared,self.rangeCapabilities=prepared,capabilities
-            if arm then
-                for _,spec in ipairs(specs)do
-                    local accepted,reason=self:arm(spec.bot_token)
-                    assert(accepted,reason or "Saved bot rule could not be armed")
-                end
-            end
+            if arm then armGroup(specs)end
         end)
         if not ok then
             -- Teardown is also valid after a world/party boundary. Never leave
@@ -657,7 +674,7 @@ function M.new(d)
             engine:invalidate("Scenario rules could not be restored")
             error(why)
         end
-        return true
+        return true,self.generation
     end
     -- The scenario coordinator arms every observer while paused, resumes the
     -- arena, then calls this once. Manual recipes mean "on Start" in that flow.
@@ -761,7 +778,7 @@ function M.new(d)
         -- dispatching B, without waiting for the next maintenance tick.
         if inEvent or engine.busy then nestedEvent=true;return end
         inEvent=true
-        local ok,why=pcall(function()
+        local ok,why=(d.runEvent or pcall)(function()
             for pass=1,12 do -- at most one nested round per supported rule
                 nestedEvent=false
                 if self.boundary then engine:invalidate(self.boundary);self.boundary=nil;return end

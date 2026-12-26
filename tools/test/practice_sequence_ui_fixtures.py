@@ -810,7 +810,7 @@ COORDINATOR = SCRIPTS / 'party_practice.lua'
 ACTORS = fixture('party-practice/bot_rules_runtime_fixtures.py')
 MOVE_EVENTS = fixture('party-practice/bot_move_fixtures.py', 'EXTRA')
 coordinator = COORDINATOR.read_text(encoding='utf-8-sig')
-routes = (coordinator[coordinator.index('function M.botRuleGeneration()'):coordinator.index('function M.setupHeld()')]
+routes = (coordinator[coordinator.index('function M.botRuleGeneration('):coordinator.index('function M.setupHeld()')]
           + coordinator[coordinator.index('function M.botRuleSnapshot('):coordinator.index('local function botSpawnContext(')])
 
 

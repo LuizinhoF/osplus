@@ -11,7 +11,11 @@ function Get-ReleasePracticePlan {
         # Same r56 runtime with the native UI feedback widget cook.
         $reviewed += '73270228ED62D26B4B1EB30F2904314E0A7CD8EB221411F530232A14825CBD95'
     }
-    if ($Version -in '0.5.0','0.5.1','0.5.2' -and (Get-PartyHash "$bundleRoot/bundle-manifest.json") -cnotin $reviewed) {
+    if ($Version -eq '0.5.3') {
+        # The Save button and keyboard input changes require the updated Practice UI.
+        $reviewed = @('CA9D7CB982C212C121209F0ED163289E667D313339909722A7B32B4144D02FF0')
+    }
+    if ($Version -in '0.5.0','0.5.1','0.5.2','0.5.3' -and (Get-PartyHash "$bundleRoot/bundle-manifest.json") -cnotin $reviewed) {
         throw "The $Version release requires reviewed Practice runtime inputs."
     }
     $manifest = Read-PartyManifest $bundleRoot

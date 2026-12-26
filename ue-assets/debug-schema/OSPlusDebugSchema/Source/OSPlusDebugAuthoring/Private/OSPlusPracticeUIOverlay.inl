@@ -806,13 +806,36 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::TestPracticeOverlayUI()
             Click(TEXT("StudioLaunchReset"));
             Check(Get(TEXT("SetupPendingAction"))==13,TEXT("reset Core plan"));
             Call(TEXT("OSPlus_ClearSetupIntent"));
+            auto PublishSave=[&](bool Value){
+                auto* Setter=W->FindFunction(TEXT("OSPlus_SetSetupSaveEnabled"));
+                if(!Setter){Errors+=TEXT("Missing setup Save API. ");return;}
+                FStructOnScope Args(Setter);
+                FindFProperty<FBoolProperty>(Setter,TEXT("Allowed"))->SetPropertyValue_InContainer(Args.GetStructMemory(),Value);
+                W->ProcessEvent(Setter,Args.GetStructMemory());
+            };
+            const auto* SaveId=TEXT("StudioSetupSave");
+            PublishSave(false);Click(SaveId);
+            Check(Visible(SaveId)&&!Enabled(SaveId)&&Get(TEXT("SetupPendingAction"))==0,TEXT("clean setup shows an inert Save"));
+            PublishSave(true);Click(SaveId);Click(TEXT("StudioRetryMode"));
+            Check(!Enabled(SaveId)&&Get(TEXT("SetupPendingAction"))==15&&Get(TEXT("SetupPendingValue"))==0&&
+                Get(TEXT("SetupPendingRevision"))==Get(TEXT("SessionRevision")),TEXT("Save queues one revisioned setup request"));
+            Call(TEXT("OSPlus_ClearSetupIntent"));
+            B(TEXT("StudioRetryConfirm"),true);Call(TEXT("OSPlus_RefreshOverlay"));Click(SaveId);
+            Check(!Enabled(SaveId)&&Get(TEXT("SetupPendingAction"))==0,TEXT("Save cannot bypass discard confirmation"));
+            B(TEXT("StudioRetryConfirm"),false);
             Page->SetPropertyValue_InContainer(W,6);
+            Call(TEXT("OSPlus_RefreshOverlay"));Click(SaveId);
+            Check(Get(TEXT("SetupPendingAction"))==15,TEXT("Bots shares the setup Save request"));
+            Call(TEXT("OSPlus_ClearSetupIntent"));
             Check(Escape(false,EKeys::F9)&&Get(TEXT("OverlayPendingAction"))==3,TEXT("Bots handles Retry chord"));
             Call(TEXT("OSPlus_ClearOverlayIntent"));
             Click(TEXT("StudioRetryMode"));
             Check(Get(TEXT("SetupPendingAction"))==14,TEXT("Retry preference in Bots"));
             Call(TEXT("OSPlus_ClearSetupIntent"));
             Page->SetPropertyValue_InContainer(W,3);Gate(false);
+            Call(TEXT("OSPlus_RefreshOverlay"));Click(SaveId);
+            Check(!Visible(SaveId)&&!Enabled(SaveId)&&Get(TEXT("SetupPendingAction"))==0,TEXT("guests cannot save the host setup"));
+            PublishSave(false);
             Click(TEXT("StudioCoreAim"));Escape(false,EKeys::F8);
             Check(Get(TEXT("SetupPendingAction"))==0&&Get(TEXT("OverlayPendingAction"))==0,TEXT("no guest launch edits or Start"));
             B(TEXT("OverlayHost"),true);I(TEXT("StudioCoreSpeed"),0);
@@ -913,7 +936,7 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::TestPracticeOverlayUI()
     Check(Visible(TEXT("StudioPendingLabel"))&&!Visible(TEXT("SequenceScroll"))&&!Enabled(TEXT("StudioBotTools"))&&
         Get(TEXT("SequencePendingAction"))==0&&Get(TEXT("OverlayPendingAction"))==0,TEXT("pending bot hides stale editor and rejects competing edits"));
     B(TEXT("StudioWaiting"),false);Call(TEXT("OSPlus_RefreshOverlay"));Click(TEXT("StudioSaveStart"));Click(TEXT("OverlaySave"));
-    Check(!Visible(TEXT("OverlaySave"))&&!Visible(TEXT("StudioSaveStart"))&&Get(TEXT("OverlayPendingAction"))==0,TEXT("manual save actions are retired"));
+    Check(!Visible(TEXT("OverlaySave"))&&!Visible(TEXT("StudioSaveStart"))&&Get(TEXT("OverlayPendingAction"))==0,TEXT("legacy checkpoint buttons stay retired"));
     Click(TEXT("OverlayStartFooter"));
     Check(Visible(TEXT("StudioFooterActions"))&&Visible(TEXT("OverlayRetryFooter"))&&!Enabled(TEXT("OverlayRetryFooter"))&&Get(TEXT("OverlayPendingAction"))==2,TEXT("Start alone begins a first trial"));
     Call(TEXT("OSPlus_ClearOverlayIntent"));B(TEXT("StudioSaved"),true);B(TEXT("OverlayCanRetry"),true);Call(TEXT("OSPlus_RefreshOverlay"));

@@ -25,7 +25,7 @@ def function(name, local=False):
 
 NAMES = ('setupHeld', 'queueChanging', 'requireSetupReleased', 'queueRequest', 'queueCancel', 'spawnCore',
          'chooseCharacter', 'chooseMap', 'chooseAwakening', 'restoreAwakenings', 'swapTeam',
-         'setupAction', 'chooseBotCharacter', 'botRuleAction', 'prepareBotSpawn', 'spawnBot', 'progressBotSpawn',
+         'setupAction', 'chooseBotCharacter', 'botRuleAction', 'layoutPosition', 'prepareBotSpawn', 'spawnBot', 'progressBotSpawn',
          'prepareSetupChange', 'finishSetupChange', 'hotkeyContext', 'hotkeyAction', 'exit')
 ROUTES = '\n'.join(function('M.' + name) for name in NAMES)
 # The two public spawn methods close over this local in the shipped chunk.

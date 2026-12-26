@@ -30,6 +30,13 @@ Dockerfile       text eol=lf
 # tree (and Linux-side tooling) is cheaper than letting them drift to CRLF.
 *.lua            text eol=lf
 
+# Optional UE4SS removal compares the installed files with the package
+# byte for byte. Preserve the shared runtime shipped in v0.5.2.
+ue4ss-bundle/**/*.lua                 text eol=crlf
+ue4ss-bundle/Mods/BPModLoaderMod/load_order.txt text eol=crlf
+ue4ss-bundle/UE4SS-settings.ini       text eol=crlf
+ue4ss-bundle/UE4SS-LICENSE.txt        text eol=crlf
+
 # === Windows-native files keep CRLF =========================================
 # These run on Windows and tools may expect CRLF.
 *.bat            text eol=crlf

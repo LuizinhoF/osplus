@@ -168,6 +168,25 @@
                     }
                     if(Case==TEXT("setup")||Case==TEXT("serve"))
                     {
+                        auto* SaveButton=View->WidgetTree->FindWidget(TEXT("StudioSetupSave"));
+                        auto* SaveText=CastChecked<UTextBlock>(View->WidgetTree->FindWidget(TEXT("StudioSetupSaveLabel")));
+                        const auto& SaveGeo=SaveButton->GetPaintSpaceGeometry();
+                        const auto& Mode=View->WidgetTree->FindWidget(TEXT("StudioRetryMode"))->GetPaintSpaceGeometry();
+                        const auto& Start=View->WidgetTree->FindWidget(TEXT("OverlayStartFooter"))->GetPaintSpaceGeometry();
+                        const FVector2D SaveSize(SaveGeo.GetLocalSize());
+                        const bool Dirty=Case==TEXT("setup");
+                        if(SaveButton->GetIsEnabled()!=Dirty||SaveSize.X<80||SaveSize.Y<32||
+                            SaveText->GetText().ToString()!=(Pt?TEXT("SALVAR"):TEXT("SAVE"))||
+                            SaveText->GetDesiredSize().X>SaveSize.X-20||
+                            SaveGeo.LocalToAbsolute(FVector2D::ZeroVector).X<=Mode.LocalToAbsolute(Mode.GetLocalSize()).X||
+                            SaveGeo.LocalToAbsolute(SaveSize).X>=Start.LocalToAbsolute(FVector2D::ZeroVector).X)
+                            Errors+=FString::Printf(TEXT("%s setup Save layout or state invalid. "),Scene);
+                        if(Dirty)
+                        {
+                            const auto Path=HitGrid->GetBubblePath(SaveGeo.LocalToAbsolute(SaveSize*.5),0,false);
+                            if(!Path.ContainsByPredicate([&](const FWidgetAndPointer& Node){return Node.Widget==SaveButton->GetCachedWidget();}))
+                                Errors+=TEXT("Setup Save is covered. ");
+                        }
                         auto SizeOf=[&](const TCHAR* Key){
                             return FVector2D(View->WidgetTree->FindWidget(*RowName(Key,1))->GetPaintSpaceGeometry().GetLocalSize());
                         };
@@ -656,7 +675,12 @@
                 });
             };
             Launch(0,false,Pt?TEXT("Automático · Parado"):TEXT("Auto start · Stationary"));
+            auto SaveAvailable=[&](bool Value){
+                Send(TEXT("OSPlus_SetSetupSaveEnabled"),[&](UFunction* Fn,void* Args){SetBool(Fn,Args,TEXT("Allowed"),Value);});
+            };
+            SaveAvailable(true);
             Capture(TEXT("setup"));
+            SaveAvailable(false);
             // Match a saved, one-bot field and exercise the opposite state
             // of the Overtime toggle plus both enabled playback controls.
             Roster(1);Session(true,true,false,true);

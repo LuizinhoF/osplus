@@ -46,9 +46,12 @@ function M.new(d)
     end
     local admittedScope
     local releaseGeneration,nativeOperation=0,nil
-    local function context(projectScope)
+    local function checkCancellation()
         assert(nativeOperation==nil or nativeOperation==releaseGeneration,"Practice setup reset was cancelled")
-        local w,pc,gm,gs,role,revision=d.context()
+    end
+    local function context(projectScope,w,pc,gm,gs,role,revision)
+        checkCancellation()
+        if role==nil then w,pc,gm,gs,role,revision=d.context()end
         assert(role=="host"and valid(w)and live(pc,w)and live(gm,w)and live(gs,w)
             and pc:IsLocalController()and pc:IsInPracticeGameMode()and pc:HasAuthority()
             and gm:HasAuthority()and gs:HasAuthority()and gs.CurrentMatchPhase==5
@@ -234,9 +237,10 @@ function M.new(d)
         return result
     end
     local function participant(token,requireIdle,expected,allowDead)
-        local w,pc,_,gs=context()
+        local w,pc,gm,gs,role,revision
         local ps,controller,pawn
         if allowDead and expected then
+            w,pc,gm,gs=context()
             -- The ordinary controls resolver deliberately excludes KO'd pawns.
             -- Retry may reset that same authoritative pawn, but cannot replace
             -- missing pawns or bind a saved setup to a new controller/owner.
@@ -260,8 +264,8 @@ function M.new(d)
                 assert(connected,"Saved participant is no longer connected")
             end
         else
-            local _,_,_,_,resolvedPS,resolvedController,resolvedPawn=d.controls():resolveTarget(token)
-            ps,controller,pawn=resolvedPS,resolvedController,resolvedPawn
+            w,pc,gm,gs,ps,controller,pawn,role,revision=d.controls():resolveTarget(token)
+            w=context(false,w,pc,gm,gs,role,revision)
         end
         assert(live(ps,w)and live(controller,w)and live(pawn,w)and pawn:IsFullyInitialized()and(allowDead or not pawn:IsDead()),
             "Wait for all participants to respawn")
@@ -366,6 +370,7 @@ function M.new(d)
         return true
     end
     local function resolveSaved(s,allowDead)
+        checkCancellation()
         local now,ps,controller,pawn=participant(s.token,false,s,allowDead);assert(sameParticipant(s,now))
         return ps,controller,pawn
     end
@@ -382,8 +387,8 @@ function M.new(d)
         -- have AI controllers. Use the authority-side cooldown tag operation
         -- and mirror the native reset of the two recharging fields only.
         local function owner()
-            context();pause:requireOwned()
             local ps,controller,pawn=resolveSaved(row)
+            pause:requireOwned()
             assert(row.bot and ps:IsABot()and pawn:IsBotControlled()and ps:HasAuthority()
                 and controller:HasAuthority()and pawn:HasAuthority(),"Saved bot ownership changed")
             local asc=ps.AbilitySystemComponent
@@ -457,11 +462,10 @@ function M.new(d)
         return false,"Health restoration did not finish participant="..row.token.." damage="..tostring(damage)
     end
     local function setCoreMotion(core,value)
-        context()
-        local movement=core.CharacterMovement
-        assert(valid(movement)and same(movement:GetOwner(),core),"Practice Core movement changed")
+        local movement
         local function check()
             local w,_,gm,gs=context()
+            movement=movement or core.CharacterMovement
             assert(live(core,w)and same(gs.CurrentRock,core)and same(gm.CurrentRock,core)
                 and same(movement,core.CharacterMovement)and same(movement:GetOwner(),core)
                 and core:HasAuthority(),"Placement target changed; select it again")
@@ -710,25 +714,43 @@ function M.new(d)
         d.controls():setOvertime(s.overtime)
         context()
     end
+    -- Check the frame budget between writes even for a single striker.
+    -- Only a phase name survives a yield. Re-resolve ownership on every
+    -- step, including after a synchronous native callback.
     local function restoreParticipant(row,step)
-        -- Each resolveSaved begins with context(), including the
-        -- cancellation epoch, then resolves the exact live participant.
-        local ps,_,pawn=resolveSaved(row,true)
-        pawn:Respawn_Multicast(false)
-        ps,_,pawn=resolveSaved(row)
-        d.controls():restoreProgression(ps,row.progression)
-        ps,_,pawn=resolveSaved(row)
-        if row.bot then
-            if not resetBotCooldowns(row)then step.cooldownIssue=step.cooldownIssue or row.token end
-        else
-            ps:PracticeModeClearAllCoolDowns_Server()
+        if step.action=="respawn"then
+            local _,_,pawn=resolveSaved(row,true)
+            pawn:Respawn_Multicast(false)
+            step.action="level"
+            return
+        elseif step.action=="level"then
+            local ps=resolveSaved(row)
+            d.controls():restoreProgression(ps,row.progression)
+            step.action="cooldowns"
+            return
+        elseif step.action=="cooldowns"then
+            if row.bot then
+                if not resetBotCooldowns(row)then step.cooldownIssue=step.cooldownIssue or row.token end
+            else
+                local ps=resolveSaved(row)
+                ps:PracticeModeClearAllCoolDowns_Server()
+            end
+            step.action="health"
+            return
+        elseif step.action=="health"then
+            local ps,_,pawn=resolveSaved(row)
+            local delta=row.energy-number(ps.AttributeSet.Energy.CurrentValue,0,1000000,"current energy")
+            if delta~=0 then
+                ps:AddEnergy(delta)
+                ps,_,pawn=resolveSaved(row)
+                assert(math.abs(ps.AttributeSet.Energy.CurrentValue-row.energy)<0.05,"Energy restoration did not finish")
+            end
+            local healthy,why=restoreHealth(row,ps,pawn)
+            if not healthy then step.healthIssue=step.healthIssue or why end
+            step.action="position"
+            return
         end
-        ps,_,pawn=resolveSaved(row)
-        ps:AddEnergy(row.energy-number(ps.AttributeSet.Energy.CurrentValue,0,1000000,"current energy"))
-        ps,_,pawn=resolveSaved(row)
-        assert(math.abs(ps.AttributeSet.Energy.CurrentValue-row.energy)<0.05,"Energy restoration did not finish")
-        local healthy,why=restoreHealth(row,ps,pawn)
-        if not healthy then step.healthIssue=step.healthIssue or why end
+        local ps,_,pawn=resolveSaved(row)
         pawn.CharacterMovement:StopMovementImmediately()
         ps,_,pawn=resolveSaved(row)
         assert(pawn:K2_TeleportTo(nativeVector(row.position),nativeRotation(row.rotation))==true,
@@ -736,6 +758,8 @@ function M.new(d)
         ps,_,pawn=resolveSaved(row)
         assert(near(vector(pawn:K2_GetActorLocation()),row.position,1),"Saved player position was adjusted by collision")
         pawn:ForceNetUpdate();context();ps:ForceNetUpdate();context()
+        step.action="respawn"
+        step.index=step.index+1
     end
     local function finishRestore(s,step,resetPending,w,gs)
         syncOvertime()
@@ -827,6 +851,7 @@ function M.new(d)
             end
             local started=os.clock()
             repeat
+                if progress and d.retryPhase then d.retryPhase(step.action or step.phase)end
                 if step.phase=="core"then
                     restoreCore(s,w,pc,gm,gs,progress)
                     step.phase="goals"
@@ -838,11 +863,10 @@ function M.new(d)
                 elseif step.phase=="hazards"then
                     hazards:restore(s.hazards,true)
                     context()
-                    step.phase="players";step.index=1
+                    step.phase="players";step.index=1;step.action="respawn"
                 elseif step.phase=="players"then
                     restoreParticipant(s.participants[step.index],step)
-                    step.index=step.index+1
-                    if step.index>#s.participants then step.phase="place"end
+                    if step.index>#s.participants then step.phase="place";step.action=nil end
                 elseif step.phase=="place"then
                     finishRestore(s,step,resetPending,w,gs)
                     launch=s.launch
@@ -854,6 +878,7 @@ function M.new(d)
                     -- anything stops being ready, require a fresh stable pair.
                     if not fieldReady(s,step.verified)then step.verified=nil;return false end
                     if step.verified then return true end
+                    if d.retryPhase then d.retryPhase("verify")end
                     step.verified=validate(s,"start")
                     return false
                 end
@@ -886,9 +911,9 @@ function M.new(d)
             return captureScene()
         end,
         captureRun=function()return captureScene(true)end,prepareLaunch=prepareLaunch,
-        retryEdits=retryEdits,resetSceneEdits=resetSceneEdits,
+        retryEdits=retryEdits,resetSceneEdits=resetSceneEdits,layoutCheckpoint=d.layoutCheckpoint,
         validate=validate,beforeRetry=d.beforeRetry,log=d.log,validateRetryRules=d.validateRetryRules,
-        restore=restore,stageRetry=d.retryFrame~=nil,
+        restore=restore,stageRetry=d.retryFrame~=nil,retryPhase=d.retryPhase,armRetryRules=d.armRetryRules,
         startCore=function(s)
             return transaction(function()
             local _,_,_,gs=context()

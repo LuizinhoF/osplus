@@ -5,8 +5,9 @@ namespace TrialLaunch
 {
 // Use the same weight and footprint for peer commands. Keep selected states,
 // playback, Add and destructive actions distinct from neutral navigation.
-void FinishControls(UWidgetTree* T)
+void FinishControls(UWidgetBlueprint* P)
 {
+    auto* T=P->WidgetTree.Get();
     const auto Normal=FSlateRoundedBoxBrush(FLinearColor(.028f,.053f,.093f),6.f,PracticeNav::Edge,1.f);
     const auto Hover=FSlateRoundedBoxBrush(FLinearColor(.023f,.13f,.17f),6.f,Training::Mint,1.f);
     const auto Down=FSlateRoundedBoxBrush(FLinearColor(.022f,.084f,.12f),6.f,Training::Mint,1.f);
@@ -61,6 +62,23 @@ void FinishControls(UWidgetTree* T)
     }
     Command(TEXT("StudioRetryMode"),11,11,8);
     CastChecked<UHorizontalBoxSlot>(T->FindWidget(TEXT("StudioRetryMode"))->Slot)->SetPadding(FMargin(0));
+    // The two retired buttons captured a checkpoint. Saving to the library
+    // is its own request, available in both editors beside the Retry mode.
+    EnsureState(P,TEXT("StudioSetupSaveEnabled"),Bool());
+    if(!FindGraph(P,TEXT("OSPlus_SetSetupSaveEnabled")))
+        Declare(P,TEXT("OSPlus_SetSetupSaveEnabled"),{{TEXT("Allowed"),Bool()}});
+    if(!FindGraph(P,TEXT("OSPlus_RefreshSetupSave")))Declare(P,TEXT("OSPlus_RefreshSetupSave"),{});
+    if(!T->FindWidget(TEXT("StudioSetupSave")))
+    {
+        auto* Row=CastChecked<UHorizontalBox>(T->FindWidget(TEXT("StudioFooterActions")));
+        auto* Btn=Access::Chip(T,TEXT("StudioSetupSave"));
+        auto* Slot=CastChecked<UHorizontalBoxSlot>(Row->InsertChildAt(Row->GetChildIndex(T->FindWidget(TEXT("StudioTrialSpace"))),Btn));
+        Slot->SetPadding({6,0,0,0});Slot->SetVerticalAlignment(VAlign_Fill);
+    }
+    auto* SaveButton=Command(TEXT("StudioSetupSave"),11,12,8,64,false);
+    SaveButton->SetStyle(CastChecked<UButton>(T->FindWidget(TEXT("SetupAddBot")))->WidgetStyle);
+    SaveButton->SetIsEnabled(false);
+    SaveButton->SetVisibility(ESlateVisibility::Collapsed);
     for(auto* Key:{TEXT("StudioRetryDiscard"),TEXT("StudioFieldDiscard")})
     {
         auto* B=Command(Key,12,12,8,138);
@@ -119,7 +137,7 @@ void RetryPrompt(UWidgetBlueprint* P)
 void Tree(UWidgetBlueprint* P)
 {
     auto* T=P->WidgetTree.Get();
-    if(T->FindWidget(TEXT("StudioTransport"))){RetryPrompt(P);FinishControls(T);return;}
+    if(T->FindWidget(TEXT("StudioTransport"))){RetryPrompt(P);FinishControls(P);return;}
     EnsureState(P,TEXT("StudioCoreSpeed"),Int());
     EnsureState(P,TEXT("StudioRetryHold"),Bool());
     const auto Chord=Type(UEdGraphSchema_K2::PC_Struct,FInputChord::StaticStruct());
@@ -201,11 +219,33 @@ void Tree(UWidgetBlueprint* P)
     Training::Put(Row,Label(T,TEXT("StudioSpeedUnits"),TEXT("u/s"),11),false,6);
     CastChecked<USizeBox>(T->FindWidget(TEXT("SetupListSize")))->SetMaxDesiredHeight(276);
     RetryPrompt(P);
-    FinishControls(T);
+    FinishControls(P);
+}
+
+UEdGraphPin* CanSaveSetup(Graph& G)
+{
+    auto* Allowed=G.Binary(TEXT("BooleanAND"),OverlayPage(G),OverlayIdle(G));
+    for(auto* Flag:{TEXT("IsOpen"),TEXT("OverlayHost"),TEXT("OverlayPaused"),TEXT("SetupAllowed"),
+        TEXT("SetupShared"),TEXT("StudioSetupSaveEnabled")})
+        Allowed=G.Binary(TEXT("BooleanAND"),Allowed,G.Get(Flag));
+    return G.Binary(TEXT("BooleanAND"),Allowed,G.Unary(TEXT("Not_PreBool"),G.Get(TEXT("StudioRetryConfirm"))));
 }
 
 bool Graphs(UWidgetBlueprint* P,FString& Errors)
 {
+    {
+        Graph G(P,Reset(P,TEXT("OSPlus_SetSetupSaveEnabled")));
+        auto* E=G.Set(G.Start(),TEXT("StudioSetupSaveEnabled"),G.In(TEXT("Allowed")));
+        G.End(G.Chain(E,G.Own(TEXT("OSPlus_RefreshSetupSave"))));
+        if(!Check(G,Errors))return false;
+    }
+    {
+        Graph G(P,Reset(P,TEXT("OSPlus_RefreshSetupSave")));
+        auto* E=Show(G,G.Start(),TEXT("StudioSetupSave"),G.Get(TEXT("OverlayHost")));
+        G.End(G.Enabled(E,G.Get(TEXT("StudioSetupSave")),CanSaveSetup(G)));
+        if(!Check(G,Errors))return false;
+    }
+    if(!Append(P,TEXT("OSPlus_ClearSetupIntent"),TEXT("OSPlus_RefreshSetupSave"),Errors))return false;
     {
         Graph G(P,Reset(P,TEXT("OSPlus_SetRetryPending")));
         auto* E=G.Set(G.Start(),TEXT("StudioRetryConfirm"),G.In(TEXT("Pending")));
@@ -249,6 +289,7 @@ bool Graphs(UWidgetBlueprint* P,FString& Errors)
         E=Show(G,E,TEXT("StudioRetryMode"),Host);
         E=G.Enabled(E,G.Get(TEXT("StudioLaunchSurface")),Editable);
         E=G.Enabled(E,G.Get(TEXT("StudioRetryMode")),Editable);
+        E=G.Chain(E,G.Own(TEXT("OSPlus_RefreshSetupSave")));
         auto* Speed=G.Get(TEXT("StudioCoreSpeed"));
         E=G.Enabled(E,G.Get(TEXT("StudioSlower")),G.Unary(TEXT("Not_PreBool"),Equal(G,Speed,0)));
         E=G.Enabled(E,G.Get(TEXT("StudioFaster")),G.Unary(TEXT("Not_PreBool"),Equal(G,Speed,3000)));
@@ -268,6 +309,7 @@ bool Graphs(UWidgetBlueprint* P,FString& Errors)
         Text(TEXT("StudioSpeedCaption"),TEXT("Speed"),TEXT("Velocidade"));
         Text(TEXT("StudioSlowerLabel"),TEXT("−"),TEXT("−"));
         Text(TEXT("StudioFasterLabel"),TEXT("+"),TEXT("+"));
+        Text(TEXT("StudioSetupSaveLabel"),TEXT("SAVE"),TEXT("SALVAR"));
         E=G.SetText(E,TEXT("StudioRetryModeLabel"),SelectText(G,G.Get(TEXT("StudioRetryHold")),
             OverlayLocalized(G,TEXT("Retry · Pause"),TEXT("Repetir · Pausar")),
             OverlayLocalized(G,TEXT("Retry · Play"),TEXT("Repetir · Jogar"))));
@@ -278,6 +320,7 @@ bool Graphs(UWidgetBlueprint* P,FString& Errors)
         };
         Tip(TEXT("StudioRetryMode"),TEXT("Toggle between playing immediately and waiting for Start after Retry."),
             TEXT("Alterne entre jogar imediatamente e esperar por Iniciar ao repetir."));
+        Tip(TEXT("StudioSetupSave"),TEXT("Save the current setup to your library."),TEXT("Salvar o treino atual na biblioteca."));
         Tip(TEXT("StudioSpeedInput"),TEXT("0 to 3000 units per second. Zero keeps the Core still."),
             TEXT("0 a 3000 unidades por segundo. Zero deixa o Núcleo parado."));
         Tip(TEXT("StudioLaunchReset"),TEXT("Reset the Core to the map spawn at rest."),TEXT("Voltar ao início do mapa com o Núcleo parado."));
@@ -300,6 +343,8 @@ bool Graphs(UWidgetBlueprint* P,FString& Errors)
     Request(Begin(TEXT("StudioCoreAim"),TEXT("OnClicked")),11,nullptr,TEXT("coreAim"));
     Request(Begin(TEXT("StudioLaunchReset"),TEXT("OnClicked")),13,nullptr,TEXT(""));
     Request(Begin(TEXT("StudioRetryMode"),TEXT("OnClicked")),14,nullptr,TEXT(""));
+    auto* SaveClick=Bound(G,TEXT("StudioSetupSave"),TEXT("OnClicked"));
+    Request(G.Guard(G.Pin(SaveClick,UEdGraphSchema_K2::PN_Then),CanSaveSetup(G)),15,nullptr,TEXT(""));
     for(int Delta:{-100,100})
     {
         auto* E=Begin(Delta>0?TEXT("StudioFaster"):TEXT("StudioSlower"),TEXT("OnClicked"));

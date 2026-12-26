@@ -28,6 +28,22 @@ local function coreFrom(scenario)
     if scenario.coreAimed then core.aimX,core.aimY=scenario.coreAimX,scenario.coreAimY end
     return core
 end
+-- The file format requires a complete lineup. Reuse the setup projection
+-- for the footer; capture native poses only when the user actually saves.
+function M.canSave(p,ctx,roster,scenario)
+    if not (ctx.host and ctx.ready and ctx.setupHeld and ctx.canManageShared
+        and roster and roster.canManageShared and not roster.pending and not roster.error
+        and scenario and scenario.paused and scenario.canEdit and not scenario.busy
+        and not scenario.cleanupPending and not scenario.retryPending) then return false end
+    local count=0
+    for _,row in ipairs(roster.roster)do
+        if row.isBot then
+            if not row.ready or not row.canEdit then return false end
+            count=count+1
+        end
+    end
+    return count>0 and count<=6 and p.layoutChanged(ctx.mapId,coreFrom(scenario),roster.roster)
+end
 local function previewMap(map,core,pt)
     if not map or not core then return map end
     local speed=core.speed==0 and (pt and "parado" or "stationary") or tostring(core.speed)
@@ -256,7 +272,7 @@ function M.new()
     -- nil = browse, 0 = current lineup, 4 = in-memory snapshot, other IDs
     -- are storage keys. Visible row indices never cross the file boundary.
     local self={}
-    local file,err,raw,confirm,job,opened,scope,origin,shownPt
+    local file,err,raw,confirm,job,opened,scope,origin,shownPt,direct
     local rows,warning,filtered,page,query,queryRevision
     local pending,shared,lookupError
     local replacing=false
@@ -273,6 +289,7 @@ function M.new()
         end
     end
     local function reset()
+        direct=nil
         painted,live,liveCore,pending,shared,lookupError=nil,nil,nil,nil,nil,nil
         file,err,raw,confirm,job,opened,scope,origin,shownPt=nil,nil,nil,nil,nil,nil,nil,nil,nil
         self.slot,rows,warning,filtered,page,query,queryRevision=nil,nil,nil,nil,nil,nil,nil
@@ -453,6 +470,24 @@ function M.new()
         assert(roster.canManageShared and not roster.pending,"Practice setup is busy")
         return roster,scenario
     end
+    local function currentLineup(w,ctx,pt,roster,scenario)
+        previewRoster(roster,scenario)
+        if sharing.code(query)then clearQuery(w);filter()end
+        read(w,0);show(w,ctx,pt)
+    end
+    function self:openSave(w,p,ctx,pt)
+        if opened or not w.IsOpen or (w.ActiveKind~=3 and w.ActiveKind~=6)
+            or w.SessionRevision~=ctx.revision or not ctx.host or not ctx.setupHeld then return end
+        local roster,scenario=stable(p,ctx)
+        if not M.canSave(p,ctx,roster,scenario)then return end
+        origin=w.ActiveKind
+        clearQuery(w)
+        reload(ctx,false)
+        w:OSPlus_Open(8)
+        opened,scope,direct=true,session(ctx,ctx.revision),true
+        currentLineup(w,ctx,pt,roster,scenario)
+        return true
+    end
     local function applyNext(w,p,revision,ctx,pt)
         local phase=job
         local pending=phase.waiting
@@ -515,6 +550,9 @@ function M.new()
         if file.core then
             assert(p.scenarioAction("coreLoad",revision,file.core)==true,"Core setup could not be applied")
         end
+        if p.rememberLayout then
+            p.rememberLayout(self.slot,ctx.mapId,coreFrom(p.scenarioSnapshot()),phase.steps)
+        end
         job=nil
         show(w,ctx,pt)
         w:OSPlus_Open(6)
@@ -553,6 +591,7 @@ function M.new()
         if not opened or not w.IsOpen or w.ActiveKind~=8 then return false end
         if job or not ctx.host or revision~=ctx.revision or w.SessionRevision~=revision or scope~=session(ctx,revision)then return true end
         if confirm then confirm=nil;show(w,ctx,pt);return true end
+        if direct then return false end
         if self.slot then pending=nil;browse(w,ctx,pt);return true end
         return false
     end
@@ -594,9 +633,7 @@ function M.new()
             elseif action==REFRESH and not pending then
                 if sharing.code(query)then lookup(w,ctx,pt)else reload(ctx,true);browse(w,ctx,pt)end
             elseif action==NEW then
-                previewRoster(stable(p,ctx))
-                if sharing.code(query)then clearQuery(w);filter()end
-                read(w,0);show(w,ctx,pt)
+                currentLineup(w,ctx,pt,stable(p,ctx))
             end
             return
         end
@@ -641,6 +678,7 @@ function M.new()
             if prompt(raw,pt and "Excluir este treino da biblioteca?" or "Delete this setup from the library?")then return end
             local ok,code=store.delete(self.slot,nil,raw)
             if ok then
+                if p.forgetLayout then p.forgetLayout(self.slot)end
                 reload(ctx,false);browse(w,ctx,pt,pt and "Treino excluído." or "Setup deleted.")
             else saved(w,ctx,pt,nil,code)end
             return
@@ -667,7 +705,7 @@ function M.new()
         if action==SAVE and self.slot~=RECEIVED then
             local roster,scenario=stable(p,ctx)
             local name=editedName(w)
-            local lineup=p.captureBotLayout(revision)
+            local lineup,assignments=p.captureBotLayout(revision)
             if #lineup==0 then show(w,ctx,pt,pt and "Adicione um bot em Configurar treino." or "Add a bot in Setup first.");return end
             if name=="" then name=file and file.name or defaultName(ctx,lineup[1],pt) end
             local data={name=name,map=ctx.mapId,bots=lineup,core=coreFrom(scenario)}
@@ -681,6 +719,7 @@ function M.new()
                 if ok then id=self.slot end
             else id,code=store.create(data)end
             if not id then saved(w,ctx,pt,nil,code);return end
+            if p.rememberLayout then p.rememberLayout(id,ctx.mapId,data.core,assignments)end
             -- Portable data is durable before capturing live timers. A cast
             -- may temporarily prevent the session checkpoint from changing.
             local invoked,captured,why=pcall(p.scenarioAction,"save",revision)
@@ -709,6 +748,7 @@ function M.new()
                 if prompt(key,question.."?",proposed.roster) then return end
             end
             assert(p.beginBotLayout(revision)==true,"Practice setup is busy")
+            if p.forgetLayout then p.forgetLayout()end
             replacing=true
             job=proposed;applyNext(w,p,revision,ctx,pt);return
         end

@@ -149,7 +149,7 @@ function make()
   context=function()return WORLD,PC,GM,GS,ROLE,REVISION end,
   partyIdentity=function()return PARTY end,
   controls=function()return {resolveTarget=function(_,token)
-   local r=assert(ROSTER[token],'Roster expired');return WORLD,PC,GM,GS,r.ps,r.controller,r.pawn
+   local r=assert(ROSTER[token],'Roster expired');return WORLD,PC,GM,GS,r.ps,r.controller,r.pawn,ROLE,REVISION
   end}end,
   loadClass=function(path)called('load');if ON_LOAD then ON_LOAD()end;return CLASS end,
   instance=function()return INSTANCE end,
@@ -212,6 +212,28 @@ end
 '''
 
 CASES = {
+    'prepared_retry_rules_cannot_arm_after_an_edit': r"""
+        local c=make();local s=rangeSpec()
+        local accepted,generation=c:restoreRules({s},false)
+        assert(accepted and generation and count('range_arm')==0)
+        c:configure(spec())
+        failed(function()c:armRestoredRules({s},generation)end)
+        assert(count('range_arm')==0 and count('cast')==0)
+    """,
+    'prepared_group_arms_only_once_with_the_same_live_members': r"""
+        local c=make();local specs={rangeSpec()}
+        local _,generation=c:restoreRules(specs,false)
+        assert(c:armRestoredRules(specs,generation) and count('range_arm')==1)
+        failed(function()c:armRestoredRules(specs,generation)end)
+        assert(count('range_arm')==1 and count('cast')==0)
+    """,
+    'prepared_group_arm_failure_retires_siblings': r"""
+        local c=make();local specs={rangeSpec('bot1'),rangeSpec('bot2')}
+        local _,generation=c:restoreRules(specs,false)
+        ON_RANGE_ARM=function(h)if h.ConfiguredBot==ROSTER.bot2.pawn then h.RangeActive=false end end
+        failed(function()c:armRestoredRules(specs,generation)end)
+        assert(count('range_arm')==2 and count('cast')==0 and next(c.ranges)==nil)
+    """,
     'scripted_native_rejection_logs_matching_slot_without_recasting': r'''
         TRACE={};CAST_REJECT=true
         local p=ROSTER.bot1

@@ -114,7 +114,7 @@ function M.new(deps)
             assert(matches(world,scope.world) and matches(pc,scope.pc) and matches(world.NetDriver,scope.driver)
                 and role==scope.role and revision==scope.revision,"Practice controls session changed")
         else scope={world=identity(world),pc=identity(pc),driver=identity(world.NetDriver),role=role,revision=revision} end
-        return world,pc,gm,gs,role
+        return world,pc,gm,gs,role,revision
     end
     local function roster(gs,world)
         local list=gs.PlayerArray
@@ -169,7 +169,7 @@ function M.new(deps)
         return matches(ps,r.ps) and matches(controller,r.controller)
     end
     local function target(token,requesterPC)
-        local world,localPC,gm,gs=context(true)
+        local world,localPC,gm,gs,role,revision=context(true)
         local ps,controller,pawn
         if requesterPC~=nil then
             assert(token=="self" and actorIn(requesterPC,world),"Guests can change only themselves")
@@ -184,7 +184,9 @@ function M.new(deps)
         if not controller then controller,pawn=resolvePS(ps,world,localPC,gs) end
         if requesterPC then assert(not ps:IsABot() and same(controller,requesterPC),"Guest request owner changed") end
         if token~="self" then assert(rowMatches(self.tokens[token],ps,controller),"Practice target selection expired") end
-        return world,localPC,gm,gs,ps,controller,pawn
+        -- Let other host adapters check their own scope against this exact
+        -- admission without a second matchmaking query for the same read.
+        return world,localPC,gm,gs,ps,controller,pawn,role,revision
     end
     local function verify(r)
         local world,localPC,_,gs=context(true)

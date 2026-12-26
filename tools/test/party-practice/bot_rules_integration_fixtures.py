@@ -29,7 +29,8 @@ def section(start, end):
 ROUTES = section('function M.controlContext()', 'function M.ensureControls()')
 ROUTES += 'do\n' + section('function M.findStatic(key)', 'local function class(object)') + 'M.testValid=valid\nend\n'
 ROUTES += section('local function stopArenaServices()', '-- Retain only our native loading task') + 'M.testStop=stopArenaServices\n'
-ROUTES += section('function M.ensureBotRules()', 'function M.readContentRotation(')
+ROUTES += section('function M.runBotEvent(', 'function M.readContentRotation(')
+ROUTES += section('function M.layoutPosition(', 'function M.layoutCheckpoint(')
 ROUTES += section('function M.setupAction(', 'function M.hotkeyContext()')
 ROUTES += section('function M.hotkeyContext()', 'function M.progressSetup()')
 ROUTES += section('function M.progressSetup()', 'local function checkUIRevision(')
@@ -171,6 +172,26 @@ end}
 '''
 
 CASES = {
+    'retry_reports_slowest_step_and_final_manual_dispatch_separately':r'''
+      local saved=M.ensureScenario();local ms=0
+      os.clock=function()return ms/1000 end
+      function saved:retry()self.retrying=true;ms=ms+4;return true end
+      function saved:progressRetry()
+        M.retryPhase('prepare');ms=ms+38;M.retryPhase('arm');ms=ms+2
+        M.retryPhase('manual');ms=ms+12;self.retrying=false;return true
+      end
+      M.scenarioAction('retry',11);ms=ms+70;M.progressRetry()
+      assert(LOG:find('slowest_step=prepare step_ms=38.00 final_pass_ms=52.00 manual_ms=12.00',1,true),LOG)
+    ''',
+    'bot_events_clear_static_lookups_on_error_and_keep_the_outer_retry_cache':r'''
+      local ms=0;os.clock=function()return ms/1000 end
+      local ok,why=M.runBotEvent(function()assert(arenaServices.retryLookups);ms=ms+60;error('test')end)
+      assert(not ok and why:find('test') and not arenaServices.retryLookups)
+      assert(LOG:find('PERF bot_event work_ms=60.00 completed=false',1,true))
+      local outer={};arenaServices.retryLookups=outer
+      assert(M.runBotEvent(function()assert(arenaServices.retryLookups==outer)end))
+      assert(arenaServices.retryLookups==outer)
+    ''',
     'staged_retry_caches_only_within_a_pass_and_fires_feedback_on_completion':r'''
       local saved=M.ensureScenario()
       local last,passes,heard,ms=nil,0,0,0

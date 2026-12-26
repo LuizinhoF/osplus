@@ -192,6 +192,7 @@ end
 -- shortcuts are entry points. No screen, pawn or input wrapper is retained.
 local STRIKERS,AWAKENINGS,SETUP,MAPS,BOTS,DRILLS,SAVED=1,2,3,4,6,7,8
 local BACK=28
+local SAVE_SETUP=15 -- SetupPendingAction, independent of the overlay's library actions.
 function M.new(p,botUI)
     local self={rows={},generation=nil,target=nil}
     function self:stop()
@@ -203,6 +204,7 @@ function M.new(p,botUI)
         self.checkpoint,self.trialPresence,self.trialFailure=nil,nil,nil
         self.retryPrompt,self.retryLocale,self.restoreGeneration=nil,nil,nil
         self.launchSignature,self.trialKeyVersion=nil,nil
+        self.saveEnabled,self.saveGeneration,self.saveRoster=nil,nil,nil
         if botUI then botUI.operation=nil end
         self.scenePlacement,self.route,self.drillFeedback=nil,nil,nil
         self.scenarioGeneration,self.scenarioSignature,self.scenarioScope,self.scenarioVisible=nil,nil,nil,false
@@ -965,6 +967,45 @@ function M.new(p,botUI)
         if self.scenarioSignature~=signature then w:OSPlus_SetScenarioState(table.unpack(values));self.scenarioSignature=signature end
         self.scenarioGeneration,self.scenarioScope,self.scenarioVisible=generation,scope,true
     end
+    local function canOpenSave(ctx,w,blocked)
+        return not blocked and ctx.ready and ctx.host and ctx.canManageShared and ctx.setupHeld
+            and ctx.revision==w.SessionRevision and w.IsOpen and (w.ActiveKind==SETUP or w.ActiveKind==BOTS)
+            and not self.retryPrompt and not self.scenePlacement and not w.StudioRetryConfirm
+            and not w.OverlayBusy and not w.PendingBusy and not w.StudioWaiting
+            and not (botUI and (botUI.operation or botUI.spawn))
+            and (w.OverlayPendingAction or 0)==0 and (w.ScenarioPendingAction or 0)==0
+            and not competingIntent(w)
+    end
+    local function refreshSave(ctx,w,blocked,roster,generation)
+        if not p.layoutChanged or (blocked and self.saveEnabled~=true) or not w.OSPlus_SetSetupSaveEnabled then return end
+        if roster then
+            -- Keep only portable fields. The full snapshot owns native art.
+            local bots={}
+            for _,r in ipairs(roster.roster)do
+                if r.isBot then
+                    bots[#bots+1]={isBot=true,token=r.token,characterId=r.characterId,team=r.team,
+                        customName=r.customName,ready=r.ready,canEdit=r.canEdit}
+                end
+            end
+            self.saveRoster={roster=bots,canManageShared=roster.canManageShared,pending=roster.pending,error=roster.error}
+            self.saveGeneration=nil
+        end
+        local enabled=false
+        -- Slate owns transient button state. Reusing the two generations
+        -- already sampled by this tick avoids additional native admission.
+        if self.saveRoster and not blocked and ctx.host and ctx.ready and ctx.canManageShared and ctx.setupHeld
+            and w.SessionRevision==ctx.revision and not w.BotPlacing
+            and not self.retryPrompt and not self.scenePlacement and not (botUI and (botUI.spawn or botUI.operation)) then
+            local key=tostring(p.botRuleGeneration(generation))..":"..tostring(self.overlayGeneration)
+            if self.saveGeneration==key then return end
+            enabled=require("practice_preset_ui").canSave(p,ctx,self.saveRoster,self.overlaySnapshot)
+            self.saveGeneration=key
+        else self.saveGeneration=nil end
+        if self.saveEnabled~=enabled then
+            w:OSPlus_SetSetupSaveEnabled(enabled)
+            self.saveEnabled=enabled
+        end
+    end
     function self:tick(ctx,w,blocked,pt)
         local epoch=tostring(ctx.revision)..":"..ctx.world:GetAddress()..":"..ctx.pc:GetAddress()
         if self.epoch~=epoch then
@@ -973,6 +1014,27 @@ function M.new(p,botUI)
             -- the previous inspector now, so its old epoch cannot clear it.
             if botUI and botUI.epoch and botUI.epoch~=epoch then botUI:stop() end
             self:stop();self.epoch=epoch
+        end
+        -- Consume the click before other mailboxes. A simultaneous action
+        -- must not become a valid Save after navigation or a prompt closes.
+        if w.SetupPendingAction==SAVE_SETUP then
+            local accepted=w.SetupPendingRevision==ctx.revision and text(w.SetupPendingToken)==""
+                and w.SetupPendingValue==0 and self.saveEnabled
+            w:OSPlus_ClearSetupIntent()
+            if accepted and canOpenSave(ctx,w,blocked) then
+                self.presets=self.presets or require("practice_preset_ui").new()
+                local ok,opened=pcall(self.presets.openSave,self.presets,w,p,ctx,pt)
+                if not ok then
+                    p.log("PRESET save preview unavailable: "..tostring(opened))
+                    w:OSPlus_SetStatus(pt and "Confira os bots e tente novamente." or "Check the lineup and try again.")
+                elseif opened then
+                    self.overlayError=nil
+                    self:syncNavigation(w)
+                    self.visible,self.editVisit=false,false
+                    refreshSave(ctx,w,true)
+                    return
+                end
+            end
         end
         -- Escape on a live floor draft restores the source menu before
         -- projecting Back. botUI retires the draft later in this same tick.
@@ -1158,6 +1220,7 @@ function M.new(p,botUI)
             w:OSPlus_SetSetupState(allowed,shared,self.overtime==true)
         end
         if not page or blocked then
+            refreshSave(ctx,w,true)
             if botUI and botUI.operation and botUI.operation.visible and w.OSPlus_SetStudioPending then
                 w:OSPlus_SetStudioPending("")
                 botUI.operation.visible=false
@@ -1166,7 +1229,10 @@ function M.new(p,botUI)
         end
         local generation=p.setupGeneration()
         local selectionChanged=w.OSPlus_BeginStudioRoster and self.studioToken~=(botUI and botUI.token or "")
-        if self.visible and self.generation==generation and not selectionChanged then return end
+        if self.visible and self.generation==generation and not selectionChanged then
+            refreshSave(ctx,w,false,nil,generation)
+            return
+        end
         local snapshot=p.setupSnapshot()
         assert(type(snapshot)=="table" and type(snapshot.roster)=="table" and #snapshot.roster<=MAX_ROWS,"Practice roster exceeds setup capacity")
         self.overtime=snapshot.overtime==true
@@ -1209,6 +1275,7 @@ function M.new(p,botUI)
             self.rows[i]=signature
         end
         self:publishStudio(snapshot,w,allowed,botStatus,ctx,pt)
+        refreshSave(ctx,w,false,snapshot,generation)
         self.generation,self.visible=generation,true
     end
     return self

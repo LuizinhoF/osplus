@@ -502,6 +502,46 @@ CASES = {
         FUN.restoreBots(WORLD,PC,GM,GS);assert(FUN.restoreBots(WORLD,PC,GM,GS))
         assert(entry.mapBotEdits.blocked and count('place-bot')==0 and SPAWNED[1].pawn.position.X==1)
     ''',
+    'file_pending_edits_follow_bot_configuration_not_gameplay_or_row_order': r'''
+        local token,rule=editLayout()
+        local lineup,assignments=M.captureBotLayout(1)
+        local item=lineup[1]
+        assert(assignments[1].token==token and assignments[1].row==item and not item.token)
+        local r={token=token,isBot=true,team=item.team,characterId=item.characterId,customName='Left'}
+        local human={token='self',level=4}
+        local function changed()return M.layoutChanged('GTD_AhtenCity',{speed=0},{r,human})end
+        assert(changed())
+        M.rememberLayout(21,'GTD_AhtenCity',{speed=0},assignments)
+        assert(not changed())
+        BPS.Level=731;BPAWN.position.X=600;r.level=7;human.level=9
+        assert(not changed() and not M.layoutChanged('GTD_AhtenCity',{speed=0},{human,r}))
+        assert(M.layoutChanged('GTD_AhtenCity',{speed=10},{r,human}))
+        assert(M.layoutChanged('GTD_Obscura',{speed=0},{r,human}))
+        assert(M.layoutChanged('GTD_AhtenCity',{speed=0},{}))
+        rule.steps[3].point.x=65;assert(changed());rule.steps[3].point.x=40;assert(not changed())
+        r.team=2;assert(changed());r.team=1;r.customName='Right';assert(changed())
+        r.customName='Left';r.characterId='CD_Other';assert(changed());r.characterId=item.characterId
+        M.layoutPosition('self',{x=234,y=123});assert(not changed())
+        M.layoutPosition(token,{x=400,y=100});assert(changed())
+        M.layoutPosition(token,item.point);assert(not changed())
+        M.forgetLayout(2);assert(not changed());M.forgetLayout(21);assert(changed())
+    ''',
+    'retry_restores_authored_positions_and_only_awakenings_that_differ_are_pending': r'''
+        local token=editLayout()
+        local item=M.captureBotLayout(1)[1]
+        local r={token=token,isBot=true,team=item.team,characterId=item.characterId,customName='Left'}
+        local function changed()return M.layoutChanged('GTD_AhtenCity',{speed=0},{r})end
+        M.rememberLayout(31,'GTD_AhtenCity',{speed=0},{{token=token,row=item}})
+        M.layoutCheckpoint(false)
+        M.layoutPosition(token,{x=500,y=100});assert(changed())
+        M.layoutCheckpoint(true);assert(not changed())
+        M.layoutPosition(token,{x=500,y=100});M.layoutCheckpoint(false);assert(changed())
+        M.layoutPosition(token,item.point);assert(not changed())
+        M.layoutCheckpoint(true);assert(changed())
+        M.layoutPosition(token,item.point)
+        assert(M.chooseBotAwakening(token,'TD_SizeIncrease',true,1));assert(changed())
+        assert(M.chooseBotAwakening(token,'TD_SizeIncrease',false,1));assert(not changed())
+    ''',
     'layout_capture_preflight_detaches_positions_steps_and_names': r'''
         local token,rule=editLayout();local rows=M.captureBotLayout(1);assert(#rows==1 and M.validateBotLayout(rows,1))
         local saved=rows[1];assert(saved.name=='Left'and saved.team==1 and saved.level==5 and saved.yaw==41)

@@ -157,7 +157,7 @@ end
 function CONTROLS:resolveTarget(token)
  for _,ps in ipairs(GS.PlayerArray)do if ps.token==token then
   assert(not ps.pawn.dead,'ordinary controls exclude dead pawn')
-  return WORLD,PC,GM,GS,ps,ps.owner,ps.pawn
+  return WORLD,PC,GM,GS,ps,ps.owner,ps.pawn,ROLE,REV
  end end
  error('token expired')
 end
@@ -202,7 +202,8 @@ local function copy(v)
  local t={} for k,item in pairs(v)do t[k]=copy(item)end return t
 end
 function make()
- return MODULE.new({beforeRetry=BEFORE_RETRY,retryFrame=RETRY_FRAME,terrainReady=TERRAIN_READY,context=function()
+ return MODULE.new({beforeRetry=BEFORE_RETRY,retryFrame=RETRY_FRAME,terrainReady=TERRAIN_READY,
+ armRetryRules=ARM_RETRY,retryPhase=PHASE,context=function()
    if CONTEXT_CALLS then CONTEXT_CALLS=CONTEXT_CALLS+1 end
    return WORLD,PC,GM,GS,ROLE,REV
  end,controls=function()return CONTROLS end,
@@ -222,7 +223,7 @@ function make()
  end,
  stopRules=function()STOPPED=STOPPED+1 end,restoreRules=function(specs,arm)
   if ON_RULES then ON_RULES(arm)end
-  RULES=copy(specs);RULE_ARMS[#RULE_ARMS+1]=arm;RULE_COPIES[#RULE_COPIES+1]=specs;return true
+  RULES=copy(specs);RULE_ARMS[#RULE_ARMS+1]=arm;RULE_COPIES[#RULE_COPIES+1]=specs;return true,42
  end,
  startManualRules=function()assert(not PAUSED);MANUAL_STARTS=MANUAL_STARTS+1;return true end})
 end
@@ -241,6 +242,57 @@ end
 function fail(fn,contains)local ok,err=pcall(fn);assert(not ok,'expected rejection');if contains then assert(tostring(err):find(contains,1,true),tostring(err))end end
 '''
 CASES = {
+    'a_slow_respawn_yields_before_level_and_rechecks_the_pawn_next_frame': r'''
+      local c,pump=staged()
+      local cpu=0;os.clock=function()return cpu end
+      ON_RESPAWN=function()cpu=cpu+.04 end
+      c:save();c:retry();assert(not pump() and CALLS[#CALLS]=='respawn:self')
+      local n=#CALLS;HOST.pawn=BOT.pawn
+      fail(function()pump()end)
+      assert(not PAUSED and #CALLS==n and MANUAL_STARTS==0 and #RULE_ARMS==0)
+    ''',
+    'slow_cooldown_clear_yields_before_energy_and_cannot_run_after_cancellation': r'''
+      local c,pump=staged()
+      local cpu=0;os.clock=function()return cpu end
+      ON_CLEAR=function()cpu=cpu+.035 end
+      c:save();c:retry();assert(not pump() and BOT.resets==1 and BOT.AttributeSet.Energy.CurrentValue==0)
+      local n=#CALLS;c:stop('travel')
+      assert(not pump() and not PAUSED and #CALLS==n and MANUAL_STARTS==0)
+    ''',
+    'manual_retry_prepares_disarmed_then_requires_a_new_ready_frame_to_launch_once': r'''
+      RULES={{bot_token='bot',trigger_kind='manual'}}
+      local armed=0;local phases={}
+      PHASE=function(name)phases[name]=true end
+      ARM_RETRY=function(specs,generation)
+       assert(PAUSED and generation==42 and specs[1].bot_token=='bot' and MANUAL_STARTS==0)
+       armed=armed+1;return true
+      end
+      local c,pump=staged();c:save()
+      for i=1,5 do
+       MANUAL_STARTS=0;c:retry();assert(not pump() and not pump() and not pump())
+       assert(PAUSED and #RULE_ARMS==i and RULE_ARMS[i]==false and armed==i-1 and not c:progressRetry())
+       LOADING=true;assert(not pump() and armed==i-1 and MANUAL_STARTS==0)
+       LOADING=false;assert(not pump() and pump())
+       assert(armed==i and MANUAL_STARTS==1 and not PAUSED and not pump() and #RULE_ARMS==i)
+      end
+      for _,name in ipairs({'core','goals','respawn','cooldowns','verify','prepare','arm','release','manual'})do assert(phases[name],name)end
+    ''',
+    'cancel_after_recipe_preparation_cannot_arm_or_launch': r'''
+      RULES={{bot_token='bot',trigger_kind='manual'}}
+      ARM_RETRY=function()error('unexpected arm')end
+      local c,pump=staged();c:save();c:retry()
+      assert(not pump() and not pump() and not pump() and #RULE_ARMS==1 and not RULE_ARMS[1])
+      c:invalidate('roster changed');assert(not pump() and not PAUSED and MANUAL_STARTS==0)
+    ''',
+    'field_movement_during_recipe_preparation_prevents_release': r'''
+      RULES={{bot_token='bot',trigger_kind='manual'}}
+      ARM_RETRY=function()error('unexpected arm')end
+      local c,pump=staged();c:save();c:retry()
+      assert(not pump() and not pump() and not pump())
+      BOT.pawn.location.X=555
+      fail(function()pump()end,'moved after Retry')
+      assert(not PAUSED and MANUAL_STARTS==0 and not RULE_ARMS[1])
+    ''',
     'automatic_retry_holds_motion_and_rules_until_consecutive_ready_frames': r'''
       local c,pump=staged()
       CORE.CharacterMovement.Velocity=vec(321,0,0);c:save()

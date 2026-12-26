@@ -33,10 +33,11 @@ function schedule(seconds,callback,bot,generation)
  if ON_SCHEDULE then ON_SCHEDULE()end
  return TIMER_RESULT or id
 end
-function make()
+function make(resolve,resolveParticipant)
  return MODULE.new({context=function()return CTX end,
   gameTime=function()return GAME_TIME or 0 end,
-  resolve=function(token)return assert(ROSTER[token],'participant expired')end,
+  resolve=resolve or function(token)return assert(ROSTER[token],'participant expired')end,
+  resolveParticipant=resolveParticipant,
   resolveCore=function()return CORE end,
   execute=function(command,bot,aim,ctx)
    NATIVE[#NATIVE+1]={command=command,bot=bot.identity,aim=aim,scope=ctx.session}
@@ -91,6 +92,60 @@ function fire(id)TIMERS[id or NEXT_TIMER].callback()end
 '''
 
 CASES = {
+    'retry_only_reads_cast_activity_for_manual_admission_execution_and_placement': r"""
+        local scans,targets=0,0
+        local c=make(function(token)
+            scans=scans+1
+            return ROSTER[token]
+        end,function(token)
+            if token=='self' then targets=targets+1 end
+            local copy={}
+            for k,v in pairs(ROSTER[token])do if k~='active_cast' then copy[k]=v end end
+            return copy
+        end)
+        local s=spec()
+        s.steps={{kind='action',action_slot=1,target_kind='participant',target_token='self'}}
+        c:replace({s},function()end)
+        assert(c:arm('bot1') and scans==0)
+        assert(c:run('bot1') and scans==1)
+        targets=0
+        ON_CHANGE=function(_,_,detail)
+            if detail=='Step 1: action requested' then
+                assert(scans==2 and targets==2)
+                ROSTER.self.position={x=45}
+            end
+        end
+        c:pump()
+        -- One target lookup on dispatch and one on either side of notification.
+        assert(targets==3 and scans==3 and #NATIVE==1 and NATIVE[1].aim.position.x==45)
+        assert(c:place('bot1',{x=0,y=0,z=0}) and scans==4)
+    """,
+    'retry_rechecks_bot_and_target_after_synchronous_callbacks': r"""
+        for _,change in ipairs({'prepare','target','cast'})do
+            local c=make(nil,function(token)
+                local r=ROSTER[token]
+                return {identity=r.identity,ready=r.ready,authority=r.authority,bot=r.bot}
+            end)
+            local s=spec()
+            s.steps={{kind='action',action_slot=1,target_kind='participant',target_token='self'}}
+            if change=='prepare' then
+                failed(function()c:replace({s},function()ROSTER.bot1.authority=false end)end)
+                ROSTER.bot1.authority=true
+            else
+                c:replace({s},function()end)
+                assert(c:arm('bot1') and c:run('bot1'))
+                ON_CHANGE=function(_,_,detail)
+                    if detail=='Step 1: action requested' then
+                        if change=='target' then ROSTER.self.identity='replaced'
+                        else ROSTER.bot1.active_cast=true end
+                    end
+                end
+                c:pump()
+                assert(row(c).state==(change=='target' and 'invalid' or 'stopped'))
+            end
+            assert(#NATIVE==0)
+        end
+    """,
     'participant_invalidation_preserves_unrelated_bot_rule': "local c=make();for i=1,2 do c:configure(spec('bot'..i,'ability'));c:arm('bot'..i)end;local generations={bot1=row(c,'bot1').generation,bot2=row(c,'bot2').generation};assert(c:invalidateParticipant('bot1','pawn1',generations));assert(row(c,'bot1').state=='invalid' and row(c,'bot2').state=='armed');c:capture(event());c:pump();assert(#NATIVE==1 and NATIVE[1].bot=='pawn2')",
     'participant_invalidation_checks_exact_identity_and_captured_generation': "local c=configured('ability');c:arm('bot1');local previous=row(c).generation;assert(not c:invalidateParticipant('bot1','foreign',{bot1=previous}));c:stop('bot1');c:arm('bot1');assert(not c:invalidateParticipant('bot1','pawn1',{bot1=previous}));assert(row(c).state=='armed')",
     'participant_target_invalidation_retires_delayed_timer_and_late_work': "local c=make();local s=spec();s.delay=.3;c:configure(s);c:run('bot1');c:pump();local generation=row(c).generation;assert(c:invalidateParticipant('self','host-pawn',{bot1=generation}));assert(#CANCELED==1 and row(c).state=='invalid');fire();c:pump();assert(#NATIVE==0)",

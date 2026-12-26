@@ -143,7 +143,14 @@ p={scenarioSnapshot=function()return sc end,setupSnapshot=function()return ss en
         assert(action=='edit' and rev==10);sc.paused=true;ctx.setupHeld=true;edits=edits+1;return true
     end,
     botRuleGeneration=function()return generation end,
-    captureBotLayout=function(rev) assert(rev==10);return capture or layout.bots end,
+    captureBotLayout=function(rev)
+        assert(rev==10)
+        local lineup,entries=capture or layout.bots,{}
+        for _,r in ipairs(ss.roster)do
+            if r.isBot then entries[#entries+1]={token=r.token,row=lineup[#entries+1]} end
+        end
+        return lineup,entries
+    end,
     validateBotLayout=function(rows,rev,retire)
         checks=checks+1;assert(rev==10 and sc.paused and #rows>0)
         for _,token in ipairs(retire) do
@@ -312,8 +319,96 @@ function setupPage()
         assert(w.OverlayPendingAction==0 and w.ScenarioPendingAction==0)
     end
 end
+function saveFooter(page)
+    cards();setupPage();w.ActiveKind=page or 3
+    ctx.setupHeld=true;sc.paused=true;sc.coreSpeed=0
+    checksForSave,savePaints=0,0
+    function w:OSPlus_SetSetupSaveEnabled(value)self.canSave=value;savePaints=savePaints+1 end
+    function w:OSPlus_ClearSetupIntent()self.SetupPendingAction=0 end
+    function w:OSPlus_SetBackAvailable(v)self.OverlayCanBack=v end
+    function w:OSPlus_Navigate(kind)self:OSPlus_Open(kind)end
+    function p.layoutChanged(map,core,roster)
+        checksForSave=checksForSave+1
+        local n=0
+        for _,row in ipairs(roster)do if row.isBot then n=n+1 end end
+        return not baseline or baseline.map~=map or baseline.speed~=core.speed or baseline.n~=n
+    end
+    function p.rememberLayout(id,map,core,entries)
+        baseline={id=id,map=map,speed=core.speed,n=#entries,bots={}}
+        for _,item in ipairs(entries)do baseline.bots[item.token]=item.row.name end
+    end
+    function p.forgetLayout(id)if not id or baseline and id==baseline.id then baseline=nil end end
+    function clickSave(revision)
+        w.SetupPendingAction=15;w.SetupPendingRevision=revision or 10;w.SetupPendingValue=0;w.SetupPendingToken=''
+        dispatch();assert(w.SetupPendingAction==0)
+    end
+    function change()
+        generation=generation+1;sc.generation=sc.generation+1;dispatch()
+    end
+end
 '''
 CASES = {
+    'footer skips the library and returns to the originating editor on Back': r'''
+        for _,page in ipairs({3,6}) do
+            saveFooter(page);pt=page==6
+            if page==3 then add('a',layout.bots[1]);add('b',layout.bots[2])end
+            dispatch();assert(w.canSave)
+            clickSave()
+            assert(w.ActiveKind==8 and not w.OverlayBrowsing and view.slot==0 and view.save and input=='')
+            assert(view.a==(pt and 'Salvar' or 'Save') and preview.n==2 and paintsBrowse==0)
+            assert(not w.canSave and writes==0 and saves==0 and edits==0 and w.OverlayCanBack)
+            input='Discard me';w.OverlayBackKind=8;dispatch(28)
+            assert(w.ActiveKind==page and w.canSave and saves==0 and writes==0)
+            clickSave();assert(input=='');dispatch(23);assert(w.ActiveKind==page and w.canSave)
+        end
+    ''',
+    'footer creates a named file only on submit and reflects actual changes': r'''
+        saveFooter();dispatch();assert(not w.canSave)
+        clickSave();assert(w.ActiveKind==3 and writes==0)
+        add('a',layout.bots[1]);add('b',layout.bots[2]);change();assert(w.canSave)
+        local attempts,paints=checksForSave,savePaints
+        for i=1,100 do dispatch()end
+        assert(attempts==checksForSave and paints==savePaints and lists==0 and reads==0)
+        clickSave();input='Pass drill';dispatch(20)
+        assert(writes==1 and saves==1 and saved(newId).name=='Pass drill')
+        assert(baseline.id==newId and baseline.bots.a=='Left' and baseline.bots.b=='Right')
+        dispatch(23);assert(not w.canSave and w.ActiveKind==3)
+        sc.retryHold=true;change();assert(not w.canSave)
+        sc.coreSpeed=1000;change();assert(w.canSave)
+        sc.coreSpeed=0;change();assert(not w.canSave)
+        clickSave();assert(w.ActiveKind==3 and writes==1)
+        dispatch(15);dispatch(35);dispatch(33);dispatch(31);dispatch(23)
+        assert(w.ActiveKind==3 and w.canSave and not saved(newId))
+    ''',
+    'footer does not clear changes on failed writes and survives Retry refusal': r'''
+        saveFooter();add('a',layout.bots[1]);add('b',layout.bots[2]);dispatch()
+        clickSave();writeFailure=true;dispatch(20)
+        assert(writes==1 and not baseline and saves==0)
+        dispatch(23);assert(w.canSave)
+        clickSave();writeFailure=false;refuseSave='Cast';dispatch(20)
+        assert(saved(newId) and baseline and view.note:find('Start to update Retry'))
+        dispatch(23);assert(not w.canSave and not sc.saved)
+    ''',
+    'save is unavailable for incomplete, stale, competing and guest edits': r'''
+        saveFooter();add('a',layout.bots[1]);dispatch();assert(w.canSave)
+        clickSave(9);assert(w.ActiveKind==3)
+        w.BotPlacing=true;clickSave();assert(not w.canSave and w.ActiveKind==3)
+        w.BotPlacing=false;ss.pending=true;change();assert(not w.canSave)
+        ss.pending=false;ss.roster[2].ready=false;change();assert(not w.canSave)
+        ss.roster[2].ready=true;change();assert(w.canSave)
+        ctx.host=false;clickSave();assert(not w.canSave and w.ActiveKind==3)
+        ctx.host=true;dispatch();assert(w.canSave)
+        w.SessionRevision=11;clickSave();assert(w.ActiveKind==3 and not w.canSave)
+        assert(not writes or writes==0);assert(lists==0)
+    ''',
+    'load marks the verified lineup clean and browse never adopts a preview': r'''
+        saveFooter();seed(1);dispatch();dispatch(15);dispatch(35);assert(not baseline)
+        dispatch(21);complete('a');dispatch();assert(not baseline)
+        complete('b');dispatch();assert(baseline and baseline.id==1 and w.ActiveKind==6 and not w.canSave)
+        sc.coreSpeed=500;change();assert(w.canSave)
+        dispatch(15);dispatch(35);dispatch(23);dispatch(23)
+        assert(w.canSave and w.ActiveKind==6 and baseline.id==1)
+    ''',
     'seventy three named saves page newest first with no full file reads while browsing': r'''
         cards()
         local labels,assets=0,0

@@ -93,6 +93,12 @@ end
 '''
 
 CASES = {
+    "opening bot action leaves the pending pane refresh for the next fast tick": """
+       pulse();savedSetup.runtime={retrying=true}
+       function M.progressRetry()savedSetup.runtime.retrying=false;WAKE=true;return true end
+       pulse(.03);assert(WAKE and COUNTS.uiTick==1)
+       pulse(.03);assert(not WAKE and COUNTS.uiTick==2 and COUNTS.tick==1)
+    """,
     "Home menu events wake one lobby pass and restart idle cadence": """
         entry=nil;state.stage='home';pulse()
         menuChanged('WBP_HomeHub_PC_C');menuChanged('WBP_GameModeSelectModal_C')

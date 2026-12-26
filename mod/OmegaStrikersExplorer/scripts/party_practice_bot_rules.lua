@@ -59,8 +59,8 @@ function M.new(deps)
     assert(type(deps)=="table" and type(deps.context)=="function" and type(deps.resolve)=="function"
         and type(deps.execute)=="function" and type(deps.schedule)=="function","Bot rule dependencies are required")
     local self={rules={},pending={},seen_events={},generation=0,dropped=0,busy=false}
-    -- Trigger sources and aim targets must be current, but can be casting.
-    -- Only the acting bot needs the native active-instance check.
+    -- Preparing rules and observing triggers need a live pawn and owner.
+    -- Only command admission and execution need the native ability walk.
     local resolveParticipant=deps.resolveParticipant or deps.resolve
 
     local function notify(rule,rejectedSlot)
@@ -99,11 +99,11 @@ function M.new(deps)
         notify(rule,rejectedSlot)
         return generation
     end
-    local function current(rule)
+    local function current(rule,resolveBot)
         local ctx=deps.context()
         local scope=scopeOf(ctx)
         assert(sameScope(scope,rule.scope),"Practice bot rule session changed")
-        local bot=deps.resolve(rule.bot_token,ctx)
+        local bot=(resolveBot or deps.resolve)(rule.bot_token,ctx)
         assert(identity(bot)==rule.bot_identity,"Practice bot pawn changed")
         assert(bot.bot==true and bot.authority==true,"Practice bot ownership changed")
         assert(bot.ready==true,"Practice bot is not ready")
@@ -125,12 +125,12 @@ function M.new(deps)
         assert(core.ready==true,"Practice Core is unavailable")
         return core
     end
-    local function validate(rule,followup)
-        local ctx,bot=current(rule)
+    local function validate(rule,resolveBot,step)
+        local ctx,bot=current(rule,resolveBot)
         -- A busy follow-up can only arm a one-shot timer. Avoid walking every
         -- target's roster on each wake. Once ready, run all checks below
         -- before notifying observers and again before issuing the command.
-        if followup and rule.previous_cast and bot.active_cast==true then return ctx,bot end
+        if step and step.kind~="wait"and rule.previous_cast and bot.active_cast==true then return ctx,bot end
         if rule.trigger_kind=="ability" then participant(rule,ctx,"trigger") end
         if rangeTrigger(rule.trigger_kind)and rule.range_core~=nil then
             local core=deps.resolveCore(ctx,rule.spec.ai~=nil)
@@ -142,14 +142,16 @@ function M.new(deps)
             end
             if rule.spec.ai then return ctx,bot,core end
         end
+        local aim
         for key,expected in pairs(rule.sequence_targets or {})do
             local selected=resolveParticipant(key,ctx)
             assert(identity(selected)==expected and selected.ready==true,"Practice sequence target changed")
+            if step and key==step.target_token then aim=selected end
         end
         -- A sequence's primary target fields are for legacy display. A Core
         -- aimed at by one step need not exist while editing or walking, nor
         -- after that step. Range observations still fence the exact Core.
-        if rule.spec.steps or (rule.spec.ai and not rule.range_core)then return ctx,bot end
+        if rule.spec.steps or (rule.spec.ai and not rule.range_core)then return ctx,bot,aim end
         return ctx,bot,target(rule,ctx)
     end
     local function enqueue(item)
@@ -224,10 +226,12 @@ function M.new(deps)
         sequenceTimer(rule,generation,math.min(left,.04*recovery.checks,.12),false)
         return false
     end
-    local function sequenceTarget(rule,step,ctx)
+    local function sequenceTarget(rule,step,ctx,aim)
         if step.target_kind=="point"then return {position=copy(step.point)}end
         if step.target_kind=="participant"then
-            local selected=resolveParticipant(step.target_token,ctx)
+            -- validate already checked this participant. Recovery reads the
+            -- game clock in canIssue, so resolve again across that callback.
+            local selected=not rule.recovery and aim or resolveParticipant(step.target_token,ctx)
             assert(identity(selected)==rule.sequence_targets[step.target_token]and selected.ready==true,
                 "Practice sequence target changed")
             return selected
@@ -263,7 +267,7 @@ function M.new(deps)
                 return
             end
             if attempt>16 then break end
-            local ok,ctx,bot=pcall(validate,rule,step.kind~="wait")
+            local ok,ctx,bot,selected=pcall(validate,rule,deps.resolve,step)
             if not ok then sequenceStop(rule,"invalid",tostring(ctx));return end
             rule.sequence_started=true
             if step.kind=="wait"and step.seconds>0 then
@@ -277,7 +281,7 @@ function M.new(deps)
                 rule.state="moving";rule.sequence_movement=movementGeneration
                 rule.detail="Step "..index..(step.overlap and ": walking during next steps" or ": walking to destination");notify(rule)
                 if not sequenceCurrent(rule,generation)or rule.sequence_movement~=movementGeneration then return end
-                ok,ctx,bot=pcall(validate,rule,true)
+                ok,ctx,bot=pcall(validate,rule,deps.resolve,step)
                 if not ok then sequenceStop(rule,"invalid",tostring(ctx));return end
                 if not canIssue(rule,generation,bot)then return end
                 rule.previous_cast=nil;rule.recovery=nil
@@ -301,17 +305,17 @@ function M.new(deps)
                 if not step.overlap then rule.resume_index=index+1;return end
                 rule.state="running"
             elseif step.kind=="action"then
-                local aimOK,aim=pcall(sequenceTarget,rule,step,ctx)
+                local aimOK,aim=pcall(sequenceTarget,rule,step,ctx,selected)
                 if not aimOK then sequenceStop(rule,"invalid",tostring(aim));return end
                 local command=copy(step);command.bot_token=rule.bot_token;command.input_event=1
                 rule.state="running";rule.detail="Step "..rule.step_index..": action requested"
                 notify(rule)
                 if not sequenceCurrent(rule,generation)or rule.movement_failed then return end
                 -- A display callback may replace a pawn or scope synchronously.
-                ok,ctx,bot=pcall(validate,rule,true)
+                ok,ctx,bot,selected=pcall(validate,rule,deps.resolve,step)
                 if not ok then sequenceStop(rule,"invalid",tostring(ctx));return end
                 if not canIssue(rule,generation,bot)then return end
-                aimOK,aim=pcall(sequenceTarget,rule,step,ctx)
+                aimOK,aim=pcall(sequenceTarget,rule,step,ctx,selected)
                 if not aimOK then sequenceStop(rule,"invalid",tostring(aim));return end
                 local castOK,accepted,detail=pcall(deps.execute,command,bot,aim,ctx)
                 if not sequenceCurrent(rule,generation)then return end
@@ -391,7 +395,7 @@ function M.new(deps)
             execute(rule,rule.generation)
             return
         end
-        local ok,why=pcall(validate,rule)
+        local ok,why=pcall(validate,rule,resolveParticipant)
         if not ok then failedTrigger(rule,why) return end
         rule.state="scheduled" rule.detail="Waiting for action" rule.accepted=nil
         -- Entry is a historical edge. Its delayed attempt can miss after the
@@ -431,7 +435,7 @@ function M.new(deps)
         local ctx=deps.context()
         local scope=scopeOf(ctx)
         local key=token(spec.bot_token)
-        local bot=deps.resolve(key,ctx)
+        local bot=resolveParticipant(key,ctx)
         local botIdentity=identity(bot)
         assert(bot.bot==true and bot.authority==true and bot.ready==true,"Practice bot is not ready or authoritative")
         local steps,targets,firstAction,skipWait
@@ -534,7 +538,7 @@ function M.new(deps)
             input_event=rule.input_event,recast=rule.recast,combo=rule.combo,
             range_slot=rule.range_slot,exit_lead=rule.exit_lead,ai=spec.ai}
         if steps then rule.spec.steps=steps end
-        validate(rule)
+        validate(rule,resolveParticipant)
         return rule
     end
     function self:configure(spec,prepare)
@@ -551,7 +555,7 @@ function M.new(deps)
             local generation=self.generation
             prepare(rule.spec,rule.bot_identity)
             assert(self.generation==generation,"Practice bot rules changed during setup")
-            validate(rule)
+            validate(rule,resolveParticipant)
         end
         if old then cancel(old)end
         self.generation=self.generation+1 rule.generation=self.generation
@@ -572,7 +576,7 @@ function M.new(deps)
             staged[rule.bot_token]=rule
         end
         assert(self.generation==generation,"Practice bot rules changed during setup")
-        for _,rule in pairs(staged)do validate(rule)end
+        for _,rule in pairs(staged)do validate(rule,resolveParticipant)end
         for _,rule in pairs(staged)do
             self.generation=self.generation+1;rule.generation=self.generation
         end
@@ -582,7 +586,7 @@ function M.new(deps)
     function self:arm(key)
         local rule=assert(self.rules[token(key)],"Configure this bot first")
         if rangeTrigger(rule.trigger_kind)then rule.range_core=nil;rule.range_event=nil;rule.range_revision=nil end
-        local ok,ctx,bot=pcall(validate,rule)
+        local ok,ctx,bot=pcall(validate,rule,resolveParticipant)
         if not ok then disarm(rule,"invalid",tostring(ctx)) return false,rule.detail end
         local generation=disarm(rule,"armed","Waiting for trigger") rule.accepted=nil
         rule.sequence_started=nil;rule.step_index=rule.spec.steps and 0 or nil
@@ -834,7 +838,7 @@ function M.new(deps)
                         rule.timer=nil rule.due_tag=nil execute(rule,item.generation)
                     end
                 elseif rule.state=="armed"or (item.kind=="range"and rule.spec.ai and rule.state=="scheduled")then
-                    local ok,ctx=pcall(current,rule)
+                    local ok,ctx=pcall(current,rule,resolveParticipant)
                     if not ok then disarm(rule,"invalid",tostring(ctx))
                     elseif item.kind=="range"then
                         if rule.range_queued and item.receipt.revision==rule.range_revision

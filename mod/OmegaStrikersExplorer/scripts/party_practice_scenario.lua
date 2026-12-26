@@ -132,6 +132,7 @@ function M.new(d)
         startCaptureFailed=false
         keepsHazards=scene.hazards and scene.hazards.keepsLive==true
         if d.resetSceneEdits then d.resetSceneEdits(checkpoint)end
+        if d.layoutCheckpoint then d.layoutCheckpoint(false) end
     end
     local function copyRecipes(source)
         local copy={}
@@ -248,18 +249,36 @@ function M.new(d)
             current()
             if job.progress and restored==false then return false end
             assert(restored==true,"Saved setup restoration was rejected")
-            -- Arm once, after the last readiness check and before releasing motion.
+            -- Build the helpers and recipes while still paused. Only keep
+            -- the generation here. The next pass rechecks the field and
+            -- the prepared group before any observer can see a trigger.
+            if job.progress and #job.recipes>0 and d.armRetryRules and not job.prepared then
+                if d.retryPhase then d.retryPhase("prepare")end
+                local accepted,generation=d.restoreRules(job.recipes,false)
+                current()
+                assert(accepted==true and type(generation)=="number","Saved bot instructions were rejected")
+                job.prepared=generation
+                return false
+            end
             if job.play and not job.progress and not job.scene.core.present and d.prepareLaunch then
                 d.prepareLaunch(false,#job.recipes>0)
                 current()
             end
-            assert(d.restoreRules(job.recipes,job.play)==true,"Saved bot instructions were rejected")
+            if d.retryPhase then d.retryPhase("arm")end
+            if job.prepared then
+                assert(d.armRetryRules(job.recipes,job.prepared)==true,"Saved bot instructions were rejected")
+            else
+                assert(d.restoreRules(job.recipes,job.play)==true,"Saved bot instructions were rejected")
+            end
             current()
             if job.play then
+                if d.retryPhase then d.retryPhase("release")end
                 assert(d.startCore(job.scene)==true,"Saved Core motion was rejected")
                 current()
+                if d.retryPhase then d.retryPhase("manual")end
                 if d.startManualRules then assert(d.startManualRules()==true,"A bot could not start")end
                 current()
+                if d.retryPhase then d.retryPhase("finish")end
             end
             return true
         end)
@@ -278,6 +297,7 @@ function M.new(d)
         restoreGeneration=restoreGeneration+1
         startCaptureFailed=false;retryUnavailable=nil
         if d.resetSceneEdits then d.resetSceneEdits(checkpoint)end
+        if d.layoutCheckpoint then d.layoutCheckpoint(true) end
         status=waiting and "Setup restored. Start when ready."or "Drill running"
         notify()
         return true

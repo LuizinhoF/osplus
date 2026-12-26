@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.3 - 2026-12-26
+
+- Save a formation directly from Set up or Edit bot. Restore goal barriers
+  and spread reset work across frames for smoother retries.
+- Keep keyboard controls active in live Practice panels and fix a loading
+  issue with modded skins.
+- Add a match chat preference and a choice of New or Vanilla emote views.
+- Let Windows Setup detect existing UE4SS versions and offer to keep
+  eligible installations.
+
+[Brazilian Portuguese and English patch notes](docs/releases/0.5.3-patch-notes.md)
+
 ## 0.5.2 - 2026-12-25
 
 - Choose Goalie, Forward or Flex when starting a search from Free Practice.

@@ -90,8 +90,9 @@ leave the Retry point alone.
   explicit aim, the host targets the opposing goal or its spawn direction.
 - **Retry** restores supported participant, Core, goal-barrier and saved hazard
   state and the recipes captured at Start. **Retry · Play** holds the field
-  while the host restores the setup across frames. The Core and bots resume
-  after the terrain, participants and Core pass checks on two separate frames.
+  while the host restores the setup across frames. Bot instructions are
+  prepared while paused. The Core and bots resume together after the host
+  verifies the instructions and the field is ready on separate frames.
   Changed recipes, marked positions, level edits, Overtime or a changed launch
   require **Discard & Retry**. Cancel leaves edits intact. A different edit
   or replay mode invalidates consent. Movement, execution progress and natural
@@ -119,13 +120,23 @@ leave the Retry point alone.
   change permitted self settings; native initialization restrictions still apply
   during an owned shared pause. Friends inspection does not change pause state.
 
+In **Set up** or **Edit bot**, the host can select **Save** next to **Retry · Play**
+to name a new setup. The button lights up when at least one bot is ready,
+lineup changes have finished and the bots or Core launch differ from the
+last saved or loaded setup. Gameplay, human player edits and the Retry mode
+do not count as changes. To replace an existing setup, open it in **Saved
+setups** and select **Update**.
+
 UI projection is generation-driven. Checkpoint validation runs at the explicit
 operation boundary; bot playback must not introduce background world scans.
 
 For Retry, compare the same setup and camera over several attempts. In
 `practice.log`, each automatic `PERF retry` line separates time in Lua calls
 (`work_ms`), the longest pass (`max_pass_ms`) and the full pause including
-time between passes (`elapsed_ms`). The travel or exit summary aggregates
+time between passes (`elapsed_ms`). Compare `slowest_step` and `step_ms`
+with `final_pass_ms`, which includes the opening manual bot sequence
+dispatch (`manual_ms`). During play, `PERF bot_event` records dispatches
+taking at least 50 ms, at most once per second. The travel or exit summary aggregates
 work per attempt. Compare with frame times on the host and guest. The host
 can check the striker mesh and animation instance, but cannot observe when
 the guest's GPU finishes rendering. The host stops a stalled reset after
