@@ -29,6 +29,7 @@ local i18n   = require("localization")
 -- consumes the same module for local sender and presence names.
 require("identity")
 local chat   = require("chat")
+local chatSettings = chat.settings
 -- profile: subscribes to identity.onPrometheusIdResolved at init() time and
 -- emits a single profile_upsert IPC message once display name is also
 -- resolved. The sidecar then PUTs /api/profiles/{pid} on the relay. Per
@@ -46,6 +47,11 @@ chat.onRoomChange     = function(room, username, team, isSpectator, revealOppone
     ipc.writeRoomChange(room, username, team, isSpectator, revealOpponents, presenceRevision)
 end
 chat.onRoomLeave      = function() ipc.writeRoomLeave() end
+chat.onSettingsNavigation = chatSettings.onNavigation
+chatSettings.isEnabled = chat.isEnabled
+chatSettings.onChanged = function(enabled)
+    if chat.setEnabled(enabled) then cfg.setPreference("matchChat", enabled) end
+end
 ipc.onPresenceReceived = function(members, room, revision, revealOpponents)
     chat.setPresence(members, room, revision, revealOpponents)
 end
@@ -88,15 +94,18 @@ if launcherOK and foldersReady == false then log.log("[SIDECAR] Could not prepar
 
 i18n.init()
 assets.initUIAudio()
+local saved = cfg.loadPreferences()
+chat.setEnabled(saved.matchChat)
+chatSettings.init()
 chat.init()
 profile.init()
 update_notification.init()
 
--- Production emote-tab override. Hooks WBP_Panel_StrikerCosmetics_C:SetActivePanel
--- via RegisterCustomEvent, redirects Emote-sub-tab clicks to our cooked
--- WBP_OSPlusEmoteLoadout widget. See mod/OSPlus/scripts/emote_loadout.lua and
--- docs/learnings/customize-page-tab-routing-architecture.md.
-local emote_loadout = require("emote_loadout"); emote_loadout.init()
+local emote_loadout = require("emote_loadout")
+emote_loadout.onViewChanged = function(useOSPlus)
+    cfg.setPreference("osplusEmotes", useOSPlus)
+end
+emote_loadout.init(saved.osplusEmotes)
 
 -- swap_test_a1 disarmed 2026-05-17 — production module (emote_loadout) supersedes
 -- the throwaway validation experiments. Keeping the file in tree for future
@@ -132,6 +141,7 @@ print("==============================================\n")
 RegisterLoadMapPostHook(function()
     log.log("[EVENT] Map loaded")
     ipc.truncateInbox()
+    chatSettings.reset()
     chat.reset()
     update_notification.reset()
     chat.onMapLoaded()
@@ -153,6 +163,7 @@ LoopInGameThreadWithDelay(30, function()
         log.log("[TICK] Game-thread polling loop running")
     end
 
+    pcall(chatSettings.tick)
     pcall(chat.tickMatchProbe)
     pcall(chat.pollPending)
     pcall(i18n.tick)
@@ -169,4 +180,4 @@ LoopAsync(cfg.HEARTBEAT_INTERVAL_MS, function()
     return false
 end)
 
-log.log("Ready! Press Enter in-match to chat.")
+log.log(chat.isEnabled() and "Ready! Press Enter in-match to chat." or "Ready! Match chat disabled.")

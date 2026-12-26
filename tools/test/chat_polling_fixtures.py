@@ -34,6 +34,7 @@ package.loadlib=function(path,entry)
 end
 io.open=function(path,mode)
     mode=mode or 'r'
+    mode=mode:gsub('b','')
     if (FILEFAIL[path] or 0)>0 then
         FILEFAIL[path]=FILEFAIL[path]-1
         error('injected file failure: '..path)
@@ -43,7 +44,7 @@ io.open=function(path,mode)
     if mode=='a' then FILES[path]=FILES[path] or '' end
     local handle={}
     function handle:read(format)
-        assert(format=='*a')
+        assert(format=='*a' or format==4097)
         READS[#READS+1]={path=path,thread=THREAD,time=NOW}
         return FILES[path]
     end
@@ -52,8 +53,14 @@ io.open=function(path,mode)
         WRITES[#WRITES+1]={path=path,value=value,thread=THREAD,time=NOW}
         return self
     end
-    function handle:close()end
+    function handle:close()return true end
     return handle
+end
+os.remove=function(path)FILES[path]=nil;return true end
+os.rename=function(src,dst)
+    if not FILES[src] or FILES[dst] or FAIL[dst] then return nil,'move failed' end
+    FILES[dst],FILES[src]=FILES[src],nil
+    return true
 end
 
 local function register(kind,delay,fn)
@@ -115,11 +122,16 @@ function engine(name,...)
 end
 function method(name)return function(...)return engine(name,...)end end
 CHAT={init=method('chat.init'),reset=method('chat.reset'),onMapLoaded=method('chat.map'),
+    isEnabled=function()return CHAT.enabled end,
+    setEnabled=function(value)CHAT.enabled=value;return true end,
     tickMatchProbe=method('chat.probe'),pollPending=method('chat.input'),
     addMessage=method('chat.message'),setPresence=method('chat.presence')}
 UPDATE={init=method('update.init'),reset=method('update.reset'),onMapLoaded=method('update.map'),
     onUpdateAvailable=method('update.available'),onMatchCompleted=method('update.match')}
 package.preload.chat=function()return CHAT end
+SETTINGS={init=method('settings.init'),tick=method('settings.tick'),
+    onNavigation=method('settings.nav'),reset=method('settings.reset')}
+CHAT.settings=SETTINGS
 package.preload.update_notification=function()return UPDATE end
 package.preload.localization=function()return {init=method('locale.init'),tick=method('locale.tick')}end
 package.preload.profile=function()return {init=method('profile.init'),tick=method('profile.tick')}end
@@ -159,6 +171,50 @@ end
 
 
 CASES = {
+    'preferences default on and persist independent choices outside the game': r'''
+        THREAD="game"
+        local path=CONFIG.LOG_DIR..[[\preferences.json]]
+        assert(CHAT.enabled and events("emotes.init")[1].args[1]==true and not FILES[path])
+        CHAT.onSettingsNavigation("menu",true)
+        assert(#events("settings.nav")==1 and SETTINGS.isEnabled())
+        SETTINGS.onChanged(false)
+        local choices=JSON.decode(FILES[path])
+        assert(not SETTINGS.isEnabled() and choices.matchChat==false and choices.osplusEmotes)
+        require("emote_loadout").onViewChanged(false)
+        SETTINGS.onChanged(true)
+        choices=JSON.decode(FILES[path])
+        assert(choices.matchChat==true and choices.osplusEmotes==false)
+        assert(not FILES[path..".pending"] and not FILES[path..".previous"])
+        for _,cb in ipairs(MAP_HOOKS) do cb() end
+        assert(#events("settings.reset")==1 and SETTINGS.isEnabled())
+        steady()
+    ''',
+    'new game restores opt outs before entering the map': r'''
+        assert(not SETTINGS.isEnabled() and events("emotes.init")[1].args[1]==false)
+        assert(#events("settings.init")==1 and #events("chat.init")==1)
+        advance(60,true,false)
+        assert(#events("settings.tick")>0)
+        steady()
+    ''',
+    'preferences handle interrupted writes and invalid data without blocking opt out': r'''
+        local path=CONFIG.LOG_DIR..[[\preferences.json]]
+        local prefs=require("config")
+        FILES[path..".previous"]='{"matchChat":false,"osplusEmotes":"bad"}'
+        local saved=prefs.loadPreferences()
+        assert(not saved.matchChat and saved.osplusEmotes)
+        FILES[path..".previous"]=nil
+        FILES[path]="{broken"
+        assert(prefs.loadPreferences().matchChat)
+        assert(prefs.setPreference("osplusEmotes",false))
+        local prior=FILES[path]
+        local rename=os.rename
+        os.rename=function(a,b)
+            if a==path..".pending" then return nil,"in use" end
+            return rename(a,b)
+        end
+        SETTINGS.onChanged(false)
+        assert(not CHAT.enabled and prior==FILES[path] and not FILES[path..".pending"])
+    ''',
     'audio prewarm shares the game scheduler across Home visits until complete': r'''
         assert(#events('audio.init')==1)
         advance(1000,true,true);assert(#events('audio.prepare')==0)
@@ -275,6 +331,8 @@ def run_case(sources, case):
     for name, global_name in [('config', 'CONFIG'), ('json', 'JSON'), ('ipc', 'IPC')]:
         globals_[global_name] = lua.execute(sources[name])
         globals_.package.preload[name] = lua.eval(f'function() return {global_name} end')
+    if case == CASES['new game restores opt outs before entering the map']:
+        lua.execute(r'''FILES[CONFIG.LOG_DIR..[[\preferences.json]]]='{"matchChat":false,"osplusEmotes":false}' ''')
     lua.execute(sources['main'])
     lua.execute('INITIAL_REGISTRATIONS=REGISTRATIONS; THREAD="test"')
     lua.execute(case)

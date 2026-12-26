@@ -7,6 +7,12 @@ local UEHelpers = require("UEHelpers")
 
 local M = {}
 
+-- A local preference, independent of the map and of the Settings overlay.
+local enabled = true
+function M.isEnabled()
+    return enabled
+end
+
 M.widget  = nil
 -- Typing state lives on the widget BP (`IsTyping` bool), so BP's outside-click
 -- catcher and Lua-driven closes share one source of truth. Read via
@@ -30,6 +36,9 @@ local inputRevision = 0
 local socialDismissalFrame = nil
 M.roomDelayTicks = 0
 M.messages = {}
+-- History belongs to the match, even while opted out of its relay room.
+-- M.currentSeed is the live join and is deliberately cleared on leave.
+local historySeed = nil
 M.feedTicks = 0
 M.feedVisible = false
 M.selectedChannel = nil
@@ -92,6 +101,15 @@ local function formatMessageLine(msg)
         .. "   " .. escapeForRichText(msg.text)
 end
 
+local function historyText()
+    if not enabled then return "" end
+    local lines = {}
+    for _, msg in ipairs(M.messages) do
+        lines[#lines + 1] = formatMessageLine(msg)
+    end
+    return table.concat(lines, "\n")
+end
+
 local function presenceTag(name)
     return "<PresenceName>" .. escapeForRichText(name) .. "</>"
 end
@@ -135,12 +153,8 @@ local function ensureWidget()
         -- destroyed-then-respawned widget. Calling these here makes the
         -- widget always reflect Lua's truth from the moment we get a
         -- reference to it.
-        local lines = {}
-        for _, msg in ipairs(M.messages) do
-            lines[#lines + 1] = formatMessageLine(msg)
-        end
         log.try("SetHistory(initial)", function()
-            M.widget:SetHistory(table.concat(lines, "\n"))
+            M.widget:SetHistory(historyText())
         end)
 
         local nameLines = {}
@@ -362,12 +376,8 @@ end
 
 local function rebuildHistory()
     if not widgetAlive() then return end
-    local lines = {}
-    for _, msg in ipairs(M.messages) do
-        lines[#lines + 1] = formatMessageLine(msg)
-    end
     log.try("SetHistory", function()
-        M.widget:SetHistory(table.concat(lines, "\n"))
+        M.widget:SetHistory(historyText())
     end)
 end
 
@@ -442,6 +452,9 @@ local function playIncomingNotification()
 end
 
 function M.addMessage(sender, text, audience, targetTeam, notify)
+    -- A relay message may already be in the shared inbox when we leave.
+    -- Drain those silently, including during the settle period before rejoin.
+    if not enabled or (notify == true and (not M.currentRoom or M.currentSeed ~= historySeed)) then return end
     table.insert(M.messages, {
         sender = sender,
         text = text,
@@ -548,15 +561,29 @@ local function readMatchSeed()
     return (readMatchState())
 end
 
-local function isInMatch()
-    return readMatchSeed() ~= nil
+local function scopeHistory(seed)
+    if seed and seed == historySeed then return end
+    historySeed = seed
+    if #M.messages == 0 then return end
+    M.messages = {}
+    M.feedTicks = 0
+    if enabled then
+        rebuildHistory()
+        if not M.isTyping() then setFeedVisible(false) end
+    end
+end
+
+local function observeMatch()
+    local seed, phase, world = readMatchState()
+    scopeHistory(seed)
+    return seed, phase, world
 end
 
 local matchProbeTimer = 0
 local MATCH_PROBE_TICKS = 30  -- retry every ~1s while waiting for seed
 
 function M.showWidget()
-    if not widgetAlive() or overlaysActive() then return end
+    if not enabled or not widgetAlive() or overlaysActive() then return end
     if M.visible then return end
     pcall(function() M.widget:SetVisibility(cfg.VIS_HIT_TEST_INVISIBLE) end)
     M.visible = true
@@ -909,7 +936,7 @@ end
 local leaveRoom
 
 local function tryJoinRoom(seed, phase, world)
-    if not world then seed, phase, world = readMatchState() end
+    if not world then seed, phase, world = observeMatch() end
     if not world then leaveRoom(); return end
     local state, admitted = readLocalPlayerChatState(world)
     if not admitted then leaveRoom(); return end
@@ -1012,23 +1039,50 @@ leaveRoom = function()
     end
 end
 
--- Shared cleanup when a match ends (via hook OR exit-poll).
--- Clears chat history so old match's messages don't leak into the next one.
--- Re-arms the probe so a false-positive end (or a back-to-back match without
--- a map transition) self-recovers within ~1s instead of waiting for the
--- next LoadMapPostHook.
-local function endMatch(reason)
-    log.log("[CHAT] Match ended (" .. reason .. "), clearing chat")
-    M.close()
-    M.inMatch = false
-    M.messages = {}
+local function deactivateChat()
+    -- CloseInput restores viewport focus. Don't call it when Settings
+    -- already closed the composer and owns the keyboard.
+    if M.isTyping() then M.close() end
+    M.roomDelayTicks = 0
+    roomRetries = 0
     M.feedTicks = 0
     M.selectedChannel = nil
     M.channelRole = nil
     M.channelTouched = false
-    rebuildHistory()
+    historyAnchorTicks = 0
+    if not enabled then rebuildHistory() end
     M.hideWidget()
     leaveRoom()
+end
+
+function M.setEnabled(value)
+    if type(value) ~= "boolean" then return false end
+    if value == enabled then return true end
+    -- A whole match transition can fit between exit probes. Check before
+    -- making any old text available, even during the room settle period.
+    if value and M.inMatch then scopeHistory(readMatchSeed()) end
+    enabled = value
+    -- Discard submissions queued by a late Blueprint text commit too.
+    if widgetAlive() then
+        pcall(function() M.widget.PendingMessage = "" end)
+    end
+    if not enabled then
+        deactivateChat()
+    elseif M.inMatch then
+        -- Join from a fresh read of the local player, team and seed.
+        M.roomDelayTicks = ROOM_SETTLE_TICKS
+        rebuildHistory()
+        M.showWidget()
+    end
+    return true
+end
+
+-- Match completion also drives update checks, even when chat is disabled.
+-- Re-arm the probe for back-to-back matches without a map transition.
+local function endMatch(reason)
+    log.log("[CHAT] Match ended (" .. reason .. ")")
+    M.inMatch = false
+    if enabled then deactivateChat() end
     matchProbeTimer = MATCH_PROBE_TICKS
     if M.onMatchEnded then
         pcall(M.onMatchEnded, reason)
@@ -1041,7 +1095,7 @@ end
 -- one — kept here so we react within a frame of the state transition.
 function M.onMatchStateChanged()
     if not M.inMatch then return end
-    if not isInMatch() then
+    if not observeMatch() then
         endMatch("state hook")
     end
 end
@@ -1049,6 +1103,7 @@ end
 function M.onMapLoaded()
     M.inMatch = false
     M.roomDelayTicks = 0
+    scopeHistory(nil)
     leaveRoom()
     M.hideWidget()
     matchProbeTimer = 1
@@ -1066,11 +1121,12 @@ function M.tickMatchProbe()
                 matchProbeTimer = MATCH_PROBE_TICKS
                 return
             end
-            if isInMatch() then
+            if observeMatch() then
                 M.inMatch = true
+                matchExitTimer = MATCH_EXIT_CHECK_TICKS
+                if not enabled then return end
                 M.roomDelayTicks = ROOM_SETTLE_TICKS
                 roomRetries = 0
-                matchExitTimer = MATCH_EXIT_CHECK_TICKS
                 M.showWidget()
                 setFeedVisible(false)
                 log.log("[CHAT] Match detected, waiting for room settle")
@@ -1081,7 +1137,7 @@ function M.tickMatchProbe()
         return
     end
 
-    if M.roomDelayTicks > 0 then
+    if enabled and M.roomDelayTicks > 0 then
         M.roomDelayTicks = M.roomDelayTicks - 1
         if M.roomDelayTicks == 0 then
             tryJoinRoom()
@@ -1093,10 +1149,10 @@ function M.tickMatchProbe()
         matchExitTimer = matchExitTimer - 1
         if matchExitTimer <= 0 then
             matchExitTimer = MATCH_EXIT_CHECK_TICKS
-            local seed, phase, world = readMatchState()
+            local seed, phase, world = observeMatch()
             if not seed then
                 endMatch("seed gone")
-            else
+            elseif enabled then
                 tryJoinRoom(seed, phase, world)
             end
         end
@@ -1178,7 +1234,7 @@ end
 
 local function applyClosedPresentation()
     setChatHeight(cfg.CHAT_PASSIVE_HEIGHT, false)
-    if overlaysActive() then
+    if not enabled or overlaysActive() then
         M.hideWidget()
         return
     end
@@ -1190,6 +1246,7 @@ local function applyClosedPresentation()
 end
 
 function M.open()
+    if not enabled then return end
     if M.isTyping() then
         log.log("[CHAT] open() blocked: already typing")
         return
@@ -1203,6 +1260,7 @@ function M.open()
         return
     end
     if anotherMenuOwnsInput() then return end
+    if #M.messages > 0 then scopeHistory(readMatchSeed()) end
     if not ensureWidget() then
         log.log("[CHAT] Cannot open: widget not found")
         return
@@ -1239,6 +1297,7 @@ end
 local function setOverlayFlag(kind, active, source)
     if not kind or M.overlayFlags[kind] == active then return end
     M.overlayFlags[kind] = active
+    if not enabled then return end
     log.log("[CHAT] Native overlay " .. kind .. "=" .. tostring(active) .. " (" .. source .. ")")
 
     if overlaysActive() then
@@ -1249,13 +1308,245 @@ local function setOverlayFlag(kind, active, source)
     end
 end
 
+local settings = {}
+M.settings = settings
+do
+    -- An extra native On/Off row in the Settings hub's Gameplay grid. The hub
+    -- owns its widgets across visits. Only the current visit is sampled by Lua.
+    local i18n = require("localization")
+
+    local SETTINGS = "/Game/Prometheus/UI/OutOfGame/HomeHub/Settings/"
+    local HUB = SETTINGS .. "WBP_SettingsHub.WBP_SettingsHub_C"
+    local TOGGLE = SETTINGS .. "WBP_SettingsExclusiveCheckmark.WBP_SettingsExclusiveCheckmark_C"
+    local UMG = "/Script/UMG."
+    local active
+
+    local function valid(obj)
+        -- A UE4SS wrapper can outlive the native widget.
+        return obj and obj:IsValid()
+            and StaticFindObject("/Script/Engine.KismetSystemLibrary:IsValid")(UEHelpers.GetKismetSystemLibrary(), obj)
+    end
+
+    local function same(a, b)
+        return valid(a) and valid(b) and a:GetAddress() == b:GetAddress()
+    end
+
+    local function path(obj)
+        return obj:GetFullName():match("^%S+ (.+)$")
+    end
+
+    local function expect(obj, class)
+        assert(valid(obj) and path(obj:GetClass()) == class, "Missing Settings widget " .. class)
+        return obj
+    end
+
+    local function localHub(hub)
+        if not valid(hub) or path(hub:GetClass()) ~= HUB then return false end
+        local viewport, pc = UEHelpers.GetGameViewportClient(), hub:GetOwningPlayer()
+        return valid(viewport) and valid(pc) and pc:IsLocalController()
+            and same(hub:GetWorld(), viewport:GetWorld()) and same(pc:GetWorld(), hub:GetWorld())
+    end
+
+    local function create(tree, class, name)
+        local cls = StaticFindObject(class)
+        assert(valid(cls), "Unavailable Settings class " .. class)
+        if name then return expect(StaticConstructObject(cls, tree, UEHelpers.FindOrAddFName(name)), class) end
+        return expect(StaticConstructObject(cls, tree), class)
+    end
+
+    -- On/Off are localized by the game. Keep the live face, outline, colors
+    -- and translations, with no borrowed slots, input delegates or siblings.
+    local function caption(toggle)
+        local canvas = expect(toggle:GetContent(), UMG .. "CanvasPanel")
+        return expect(canvas:GetChildAt(0), UMG .. "TextBlock")
+    end
+
+    local function setLabel(target, source, text)
+        target:SetFont(source.Font)
+        target:SetColorAndOpacity(source.ColorAndOpacity)
+        target:SetText(text)
+    end
+
+    local function refreshText(hub, label, on, off)
+        local source = expect(hub.TextBlockAbilitiesVisual, UMG .. "TextBlock")
+        local yes = caption(expect(hub.StrikeIndicatorsOn, TOGGLE))
+        local no = caption(expect(hub.StrikeIndicatorsOff, TOGGLE))
+        setLabel(label, source, FText(i18n.localize({en="Enable in-game chat", ["pt-BR"]="Ativar chat na partida"})))
+        setLabel(caption(on), yes, yes:GetText())
+        setLabel(caption(off), no, no:GetText())
+    end
+
+    local function addChoice(tree, strip, rightPadding)
+        local toggle = create(tree, TOGGLE)
+        local canvas = create(tree, UMG .. "CanvasPanel")
+        local text = create(tree, UMG .. "TextBlock")
+        local center = {X=0.5, Y=0.5}
+        local slot = canvas:AddChildToCanvas(text)
+        slot:SetAnchors({Minimum=center, Maximum=center})
+        slot:SetAlignment(center)
+        slot:SetPosition({X=0, Y=0})
+        slot:SetAutoSize(true)
+        assert(valid(toggle:SetContent(canvas)), "Could not attach toggle text")
+        local child = strip:AddChildToHorizontalBox(toggle)
+        child:SetSize({Value=1, SizeRule=1}) -- Fill
+        child:SetPadding({Left=0, Top=0, Right=rightPadding, Bottom=0})
+    end
+
+    -- AbilitiesVisual occupies 33–34. The next divider begins at 50. Mirror
+    -- that last Gameplay row and leave every native slot and column fill intact.
+    local ROW = 35
+    local function attach(grid, label, background, options)
+        for i=0,grid:GetChildrenCount()-1 do
+            local slot = grid:GetChildAt(i).Slot
+            assert(slot.Row >= ROW+2 or slot.Row+slot.RowSpan <= ROW, "Gameplay row is already occupied")
+        end
+        local function add(widget, column, left, top, right, bottom)
+            local slot = grid:AddChildToGrid(widget, ROW, column)
+            slot:SetRowSpan(2)
+            slot:SetPadding({Left=left, Top=top, Right=right, Bottom=bottom})
+            return slot
+        end
+        add(label, 0, 0, 0, 30, 0):SetVerticalAlignment(2) -- Center
+        add(background, 1, -20, 0, -20, 0)
+        add(options, 1, 0, 20, 0, 20)
+    end
+
+    local function show(hub)
+        local tree = hub.WidgetTree
+        local grid = expect(hub.BigMainGrid, UMG .. "GridPanel")
+        assert(valid(tree) and same(tree:GetOuter(), hub) and same(grid:GetOuter(), tree), "Settings owner changed")
+        -- Resolve only our named roots on this specific pooled hub. Never use
+        -- a live native control as a construction template.
+        local function root(name, class)
+            local widget = StaticFindObject(path(tree) .. "." .. name)
+            if not widget or not widget:IsValid() then return create(tree, UMG .. class, name) end
+            expect(widget, UMG .. class)
+            local parent = widget:GetParent()
+            assert(same(widget:GetOuter(), tree) and (not valid(parent) or same(parent, grid)), "Foreign Settings row")
+            return widget
+        end
+        local label = root("OSPlusMatchChatLabel", "TextBlock")
+        local background = root("OSPlusMatchChatBackground", "Image")
+        local options = root("OSPlusMatchChatOptions", "SizeBox")
+        local strip = options:GetContent()
+        if not valid(strip) then
+            strip = create(tree, UMG .. "HorizontalBox")
+            addChoice(tree, strip, 20)
+            addChoice(tree, strip, 0)
+            assert(valid(options:SetContent(strip)), "Could not attach chat controls")
+        end
+        expect(strip, UMG .. "HorizontalBox")
+        local on = expect(strip:GetChildAt(0), TOGGLE)
+        local off = expect(strip:GetChildAt(1), TOGGLE)
+        refreshText(hub, label, on, off)
+        label:SetAutoWrapText(true)
+        background:SetBrush(expect(hub.AbilitiesVisualRow, UMG .. "Image").Brush)
+        options:SetHeightOverride(60)
+        local enabled = settings.isEnabled()
+        on:SetIsChecked(enabled)
+        off:SetIsChecked(not enabled)
+        if not same(options:GetParent(), grid) or not same(label:GetParent(), grid) or not same(background:GetParent(), grid) then
+            -- A rebuilt grid may retain only part of our row. Reattach the three
+            -- owned roots together to preserve background/control paint order.
+            local function detach()
+                for _, widget in ipairs({label, background, options}) do
+                    if same(widget:GetParent(), grid) then widget:RemoveFromParent() end
+                end
+            end
+            detach()
+            local ok, err = pcall(attach, grid, label, background, options)
+            if not ok then
+                detach()
+                error(err)
+            end
+        end
+        active = {hub=path(hub), address=hub:GetAddress(), grid=grid:GetAddress(),
+            label=path(label), options=path(options), strip=strip:GetAddress(),
+            on=on:GetAddress(), off=off:GetAddress(), enabled=enabled}
+    end
+
+    -- The native hub binds clicks only on its authored instances. A new
+    -- SettingsExclusiveCheckmark has the native style but no click delegate.
+    -- Read the pair only during Settings, including one final sample on close.
+    local function sample()
+        local hub = StaticFindObject(active.hub)
+        local options = StaticFindObject(active.options)
+        if not localHub(hub) or hub:GetAddress() ~= active.address or not valid(options)
+            or not same(options:GetParent(), hub.BigMainGrid) or hub.BigMainGrid:GetAddress() ~= active.grid then
+            active = nil
+            return
+        end
+        local strip = options:GetContent()
+        if not valid(strip) or strip:GetAddress() ~= active.strip then active = nil; return end
+        local on, off = strip:GetChildAt(0), strip:GetChildAt(1)
+        if not valid(on) or not valid(off) or on:GetAddress() ~= active.on or off:GetAddress() ~= active.off then
+            active = nil
+            return
+        end
+        if active.refresh then
+            refreshText(hub, expect(StaticFindObject(active.label), UMG .. "TextBlock"), on, off)
+            active.refresh = nil
+        end
+        local yes, no = on:IsChecked(), off:IsChecked()
+        if (active.enabled and no) or (not active.enabled and yes) then
+            local visit = active
+            local ok, err = pcall(settings.onChanged, not active.enabled)
+            if not ok then log.log("[CHAT] Could not change chat preference: " .. tostring(err)) end
+            if active ~= visit then return end
+        end
+        -- Selecting the current choice again, or a rejected save, must leave
+        -- exactly the accepted choice highlighted.
+        active.enabled = settings.isEnabled()
+        if yes ~= active.enabled then on:SetIsChecked(active.enabled) end
+        if no == active.enabled then off:SetIsChecked(not active.enabled) end
+    end
+
+    function settings.tick()
+        if not active then return end
+        local ok, err = pcall(sample)
+        if not ok then
+            active = nil
+            log.log("[CHAT] Gameplay setting unavailable: " .. tostring(err))
+        end
+    end
+
+    function settings.onNavigation(hub, open)
+        if active and valid(hub) and hub:GetAddress() == active.address then
+            settings.tick()
+            active = nil
+        end
+        if open and localHub(hub) then
+            active = nil
+            local ok, err = pcall(show, hub)
+            if not ok then log.log("[CHAT] Could not add Gameplay setting: " .. tostring(err)) end
+        end
+    end
+
+    function settings.reset()
+        active = nil
+    end
+
+    function settings.init()
+        i18n.onLocaleChanged(function()
+            if active then active.refresh = true end
+        end)
+    end
+end
+
 local function handleOverlayNavigation(context, active, source)
-    local class = menuClass(unwrapHookValue(context))
+    local menu = unwrapHookValue(context)
+    local class = menuClass(menu)
     -- WBP_InGameMenu_PC is the always-on match HUD. Only Settings owns
     -- passive feed visibility; social menus just take priority over Enter.
     if class and class:find("WBP_SettingsHub", 1, true) then
+        -- UE4SS only dispatches the first subscriber for a custom event
+        -- name. Share the Settings lifecycle even when chat is turned off.
+        if M.onSettingsNavigation then
+            local ok, err = pcall(M.onSettingsNavigation, menu, active)
+            if not ok then log.log("[CHAT] Settings navigation failed: " .. tostring(err)) end
+        end
         setOverlayFlag("settings", active, source)
-    elseif SOCIAL_MENUS[class] and M.inMatch then
+    elseif enabled and SOCIAL_MENUS[class] and M.inMatch then
         inputRevision = inputRevision + 1
         if not active then
             local ok, frame = pcall(function() return UEHelpers.GetKismetSystemLibrary():GetFrameCount() end)
@@ -1301,7 +1592,7 @@ local function tickChatPresentation()
 end
 
 function M.pollPending()
-    if not widgetAlive() then return end
+    if not enabled or not widgetAlive() then return end
     tickChatPresentation()
 
     local raw = readPending()
@@ -1320,7 +1611,6 @@ function M.pollPending()
     if not body or body == "" then return end
 
     local sender = identity.resolveDisplayName() or M.currentUsername or identity.getBestLocalName()
-    log.log("[CHAT] Received: " .. body)
     M.addMessage(sender, body, audience, targetTeam)
     if M.onChatSent then
         pcall(function() M.onChatSent(sender, body, audience, targetTeam) end)
@@ -1357,6 +1647,7 @@ function M.reset()
     roomRetries = 0
     matchProbeTimer = 0
     matchExitTimer = 0
+    historySeed = nil
     M.messages = {}
     M.presence = {}
     notificationSound = nil
@@ -1382,32 +1673,29 @@ end
 -- main.lua as a multiplexer because they cross multiple features (map load
 -- resets chat AND truncates the IPC inbox); main fans out to each
 -- feature's M.onMapLoaded / M.reset hooks from there.
-function M.init()
-    RegisterKeyBind(cfg.CHAT_KEY, function()
+-- Keybinds stay registered once. A queued key must expire even if the
+-- player turns chat back on before game-thread dispatch.
+local function chatKey(action)
+    return function()
+        if not enabled then return end
         local revision = inputRevision
         ExecuteInGameThread(function()
-            if revision == inputRevision and not M.isTyping() then
-                M.open()
-            end
+            if enabled and revision == inputRevision then action() end
         end)
-    end)
+    end
+end
 
-    RegisterKeyBind(cfg.CHAT_CANCEL_KEY, function()
-        ExecuteInGameThread(function()
-            if M.isTyping() then
-                M.close()
-            end
-        end)
-    end)
-
-    RegisterKeyBind(cfg.CHAT_CHANNEL_KEY, function()
-        ExecuteInGameThread(function() cycleChannel(1) end)
-    end)
+function M.init()
+    RegisterKeyBind(cfg.CHAT_KEY, chatKey(function()
+        if not M.isTyping() then M.open() end
+    end))
+    RegisterKeyBind(cfg.CHAT_CANCEL_KEY, chatKey(function()
+        if M.isTyping() then M.close() end
+    end))
+    RegisterKeyBind(cfg.CHAT_CHANNEL_KEY, chatKey(function() cycleChannel(1) end))
 
     local shiftTabOk, shiftTabErr = pcall(function()
-        RegisterKeyBind(cfg.CHAT_CHANNEL_KEY, { ModifierKey.SHIFT }, function()
-            ExecuteInGameThread(function() cycleChannel(-1) end)
-        end)
+        RegisterKeyBind(cfg.CHAT_CHANNEL_KEY, { ModifierKey.SHIFT }, chatKey(function() cycleChannel(-1) end))
     end)
     if not shiftTabOk then
         log.log("[CHAT] Shift+Tab channel keybind failed: " .. tostring(shiftTabErr))

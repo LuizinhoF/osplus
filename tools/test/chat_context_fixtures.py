@@ -63,7 +63,7 @@ local ui=obj({IsTyping=false,PendingMessage=''})
 function ui:SetVisibility(v)writes=writes+1;self.visibility=v end
 function ui:SetHistory(v)writes=writes+1;self.history=v end
 function ui:SetPresence(v)writes=writes+1;self.presence=v end
-function ui:CloseInput()self.IsTyping=false end
+function ui:CloseInput()self.IsTyping=false;self.closes=(self.closes or 0)+1 end
 function ui:OpenInput()self.IsTyping=true;opens=opens+1 end
 local child={SetVisibility=function()writes=writes+1 end,
     SetHeightOverride=function()writes=writes+1 end,
@@ -85,7 +85,9 @@ package.preload.utils=function()return {
     getPlayerController=function()scans[#scans+1]='utils:controller';return world.pc end,
     getWorld=function()scans[#scans+1]='utils:world';return world end,
 }end
-package.preload.assets=function()return {}end
+sounds=0
+package.preload.assets=function()return {findAsset=function()return obj()end}end
+package.preload.localization=function()return {}end
 package.preload.identity=function()return {
     resolveDisplayName=function()return friendly end,
     getBestLocalName=function()return fallback end,
@@ -96,7 +98,9 @@ package.preload.log=function()return {
 }end
 function RegisterHook(path,pre,post)hooks[path]={pre=pre,post=post};return 1,2 end
 function RegisterCustomEvent(name,fn)events[name]=fn end
-function RegisterKeyBind(key,fn,shift)keys[key]=shift or fn end
+function RegisterKeyBind(key,fn,shift)
+    if shift then keys['shift'..key]=shift else keys[key]=fn end
+end
 function ExecuteInGameThread(fn)fn()end
 ModifierKey={SHIFT=1};function FText(v)return v end
 function tick(n)for i=1,n do M.tickMatchProbe()end end
@@ -114,6 +118,9 @@ function prepareInput()
     local lib={GetFrameCount=function() return frame end}
     H.GetKismetSystemLibrary=function() return lib end
     function StaticFindObject(path)
+        if path=='/Script/Engine.Default__GameplayStatics' then
+            return {PlaySound2D=function()sounds=sounds+1 end}
+        end
         if path=='/Script/Engine.KismetSystemLibrary:IsValid' then
             return function(_,x) return x.valid and not x.retired end
         end
@@ -149,6 +156,155 @@ end
 '''
 
 CASES = {
+    'Settings navigation still reaches the row when chat is off': '''
+        prepareInput()
+        local settings=menu('WBP_SettingsHub_C')
+        local visits={}
+        M.onSettingsNavigation=function(hub,open)
+            assert(hub==settings)
+            visits[#visits+1]=open
+        end
+        M.setEnabled(false)
+        events.OnNavigatedTo(wrap(settings))
+        events.OnNavigatedTo(wrap(dm))
+        hooks['/Script/OdyUI.OdyMenu:CloseSelf'].post(wrap(settings))
+        assert(#visits==2 and visits[1]==true and visits[2]==false)
+        assert(not M.isEnabled() and not M.overlayFlags.settings and not M.visible)
+    ''',
+    'opting out during startup survives travel without suppressing match completion': '''
+        assert(M.isEnabled() and M.setEnabled(false))
+        assert(not M.isEnabled() and not M.widget and #scans==0)
+        prepareInput();tick(180);enter()
+        assert(M.inMatch and not M.visible and opens==0 and #joins==0 and pcReads==0)
+        assert(widget.visibility==CONFIG.VIS_COLLAPSED)
+        M.reset();changeWorld(makeWorld('GameState_Game_C',9876,5));M.onMapLoaded();tick(120)
+        assert(ended==1 and M.inMatch and not M.isEnabled() and #joins==0 and leaves==0)
+        world.GameState.data.CurrentMatchSeed=0;tick(60)
+        assert(ended==2 and not M.inMatch and #joins==0 and leaves==0)
+        assert(not M.setEnabled('true') and not M.isEnabled())
+    ''',
+    'disabling leaves once and restores local history without replaying text or sound': '''
+        prepareInput();local room,revision=M.currentRoom,M.presenceRevision
+        assert(M.setPresence({'Friend'},room,revision,false))
+        M.addMessage('Friend','old','team',0,true);assert(M.feedVisible and #M.messages==1 and sounds==1)
+        local history=widget.history
+        enter();assert(M.isTyping());widget.PendingMessage='do not send'
+        local sent=0;M.onChatSent=function()sent=sent+1 end
+        M.setEnabled(false);M.setEnabled(false)
+        assert(M.inMatch and ended==0 and leaves==1 and not M.currentRoom and not M.isTyping())
+        assert(widget.closes==1 and widget.PendingMessage=='' and widget.visibility==CONFIG.VIS_COLLAPSED)
+        assert(not M.visible and not M.feedVisible and M.feedTicks==0 and not M.selectedChannel)
+        assert(widget.history=='' and widget.presence=='' and #M.presence==0 and #M.messages==1)
+        widget.PendingMessage='late commit';local before=writes
+        M.pollPending();M.open();M.showWidget();M.addMessage('Friend','late','team',0,true)
+        assert(not M.setPresence({'Late'},room,revision,false))
+        tick(180);assert(sent==0 and writes==before and #M.messages==1 and #joins==1)
+        M.setEnabled(true);M.pollPending();M.addMessage('Friend','late','team',0,true)
+        assert(sent==0 and #M.messages==1 and widget.PendingMessage=='' and widget.history==history)
+        assert(not M.feedVisible and M.feedTicks==0 and sounds==1)
+        tick(30);assert(#joins==2 and M.presenceRevision>revision)
+        assert(not M.setPresence({'Late'},room,revision,false))
+        assert(M.setPresence({'New'},room,M.presenceRevision,false))
+        assert(not M.feedVisible and M.feedTicks==0 and sounds==1)
+        enter();assert(M.feedVisible and widget.history==history)
+        widget.PendingMessage='hello';M.pollPending()
+        assert(sent==1 and #M.messages==2 and M.messages[1].text=='old' and M.messages[2].text=='hello')
+    ''',
+    'repeated off and on inside Settings preserves history before the next room join': '''
+        prepareInput();local settings=menu('WBP_SettingsHub_C')
+        M.addMessage('Me','first','all');M.addMessage('Friend','second','team',0,true)
+        local history=widget.history
+        events.OnNavigatedTo(wrap(settings))
+        for i=1,3 do
+            M.setEnabled(false);tick(1);M.setEnabled(true);tick(1)
+            assert(not M.visible and not M.feedVisible and #M.messages==2)
+        end
+        events.OnNavBack(wrap(settings))
+        assert(not M.feedVisible and sounds==1 and #joins==1 and leaves==1)
+        enter();assert(widget.history==history and M.isTyping())
+        tick(30);assert(#joins==2 and sounds==1 and widget.history==history)
+    ''',
+    'a changed seed before the next probe cannot restore history when chat is re-enabled': '''
+        prepareInput();M.addMessage('Friend','old','team',0,true);M.setEnabled(false)
+        world.GameState.data.CurrentMatchSeed=9876;M.setEnabled(true);enter()
+        assert(M.isTyping() and #M.messages==0 and widget.history=='' and sounds==1)
+        tick(30);assert(M.currentSeed==9876 and #M.messages==0)
+        M.addMessage('Friend','fresh','team',0,true)
+        assert(#M.messages==1 and M.messages[1].text=='fresh' and sounds==2)
+    ''',
+    'observing a different match while off discards history even if the old seed returns': '''
+        prepareInput();M.addMessage('Friend','old','team',0);M.setEnabled(false)
+        world.GameState.data.CurrentMatchSeed=9876;tick(60)
+        assert(#M.messages==0 and #joins==1)
+        world.GameState.data.CurrentMatchSeed=1234;M.setEnabled(true);tick(30)
+        assert(M.currentSeed==1234 and widget.history=='' and #M.messages==0)
+    ''',
+    'ending a match while off forgets history before a same-seed rematch': '''
+        prepareInput();M.addMessage('Me','old','all');M.setEnabled(false)
+        world.GameState.data.CurrentMatchSeed=0
+        hooks['/Script/Engine.GameState:OnRep_MatchState'].pre()
+        assert(ended==1 and #M.messages==0)
+        world.GameState.data.CurrentMatchSeed=1234;tick(30);M.setEnabled(true);tick(30)
+        assert(M.currentSeed==1234 and #M.messages==0 and widget.history=='')
+    ''',
+    'same-seed map travel while off cannot carry over chat': '''
+        prepareInput();M.addMessage('Me','old','all');M.setEnabled(false)
+        M.reset();changeWorld(makeWorld('GameState_Game_C',1234,5));M.onMapLoaded();tick(31)
+        M.setEnabled(true);tick(30);enter()
+        assert(M.currentSeed==1234 and #M.messages==0 and widget.history=='')
+    ''',
+    'a seed change during rejoin clears old history before the next composer opens': '''
+        prepareInput();M.addMessage('Me','old','all');M.setEnabled(false);M.setEnabled(true)
+        world.GameState.data.CurrentMatchSeed=9876;enter()
+        assert(M.isTyping() and #M.messages==0 and widget.history=='')
+        tick(30);assert(M.currentSeed==9876 and #M.messages==0)
+    ''',
+    'a new room cannot display the previous match in the passive feed': '''
+        prepareInput();M.addMessage('Me','old','all');M.setEnabled(false);M.setEnabled(true)
+        world.GameState.data.CurrentMatchSeed=9876;tick(30)
+        assert(M.currentSeed==9876 and #M.messages==0 and widget.history=='' and not M.feedVisible)
+        M.addMessage('Friend','new','team',0,true)
+        assert(M.feedVisible and #M.messages==1 and M.messages[1].text=='new' and sounds==1)
+        world.GameState.data.CurrentMatchSeed=8765;tick(60)
+        assert(M.currentSeed==8765 and #M.messages==0 and widget.history=='' and not M.feedVisible)
+    ''',
+    'both directions of the Settings toggle preserve native focus and current player routing': '''
+        prepareInput();local settings=menu('WBP_SettingsHub_C')
+        enter();events.OnNavigatedTo(wrap(settings));assert(widget.closes==1)
+        M.setEnabled(false);events.OnNavBack(wrap(settings));enter()
+        assert(opens==1 and not M.visible and not M.isTyping() and widget.closes==1)
+        world.pc.PlayerState.AssignedTeam=2
+        events.OnNavigatedTo(wrap(settings));M.setEnabled(true);M.setEnabled(true)
+        tick(120);enter()
+        assert(#joins==2 and M.currentTeam==1 and not M.visible and opens==1 and widget.closes==1)
+        events.OnNavigatedAway(wrap(settings));enter()
+        assert(opens==2 and M.isTyping() and M.selectedChannel=='team')
+    ''',
+    'no key dispatch while disabled and stale keys cannot act on a re-enabled composer': '''
+        prepareInput()
+        local queue={};local dispatch=ExecuteInGameThread
+        function ExecuteInGameThread(fn)queue[#queue+1]=fn end
+        for _,press in pairs(keys)do press()end
+        assert(#queue==4);M.setEnabled(false)
+        for _,press in pairs(keys)do press()end
+        assert(#queue==4);M.setEnabled(true);tick(30);ExecuteInGameThread=dispatch
+        enter();assert(opens==1 and M.isTyping())
+        for _,action in ipairs(queue)do action()end
+        assert(opens==1 and M.isTyping() and not M.channelTouched)
+        keys[CONFIG.CHAT_CHANNEL_KEY]();assert(M.selectedChannel=='all')
+        keys['shift'..CONFIG.CHAT_CHANNEL_KEY]();assert(M.selectedChannel=='team')
+    ''',
+    'disabling during delayed room admission cancels retries across match changes': '''
+        friendly=nil;prepare();assert(#joins==0 and M.roomDelayTicks>0)
+        M.setEnabled(false);friendly='Recovered';tick(660)
+        assert(M.roomDelayTicks==0 and #joins==0 and leaves==0)
+        world.GameState.data.CurrentMatchSeed=0
+        hooks['/Script/Engine.GameState:OnRep_MatchState'].pre()
+        assert(ended==1 and not M.inMatch)
+        M.setEnabled(true);tick(120);assert(#joins==0)
+        world.GameState.data.CurrentMatchSeed=4321;tick(60)
+        assert(M.currentSeed==4321 and #joins==1 and M.currentUsername=='Recovered')
+    ''',
     'native DM Enter leaves OSPlus input and pending text untouched': '''
         prepareInput();top=dm;widget.PendingMessage='keep'
         local prior=writes;enter()

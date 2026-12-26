@@ -3,10 +3,9 @@
     ==============================================================
     Production override module for the customize-page Emote sub-tab.
 
-    When the user clicks the Emote sub-tab on the customize page, this module
-    redirects display from the native WBP_Panel_StrikerEmoticons panel to our
-    cooked WBP_OSPlusEmoteLoadout widget. Native Skins and Goal Explosion
-    sub-tabs are untouched.
+    A local preference selects the native WBP_Panel_StrikerEmoticons panel
+    (Vanilla) or the cooked WBP_OSPlusEmoteLoadout widget (New) within the
+    Emote tab. Native Skins and Goal Explosion sub-tabs are untouched.
 
     Mechanism: RegisterCustomEvent on the pure-BP SetActivePanel function;
     when fired with the native Emoticons panel as target, construct (or reuse)
@@ -71,6 +70,8 @@ local cachedOSPlusClass = nil
 -- Recursion guard for the SetActivePanel redirect — the inner recursive call
 -- must not re-fire this hook.
 local inRedirect = false
+local preferNew = true
+local viewSelector
 
 -- Per-widget character UObject. Cached at push time keyed by widget full name
 -- so the equip-request callback can pass the right character into
@@ -377,6 +378,7 @@ local function stopGrid()
 end
 
 local function leaveEmotes()
+    if viewSelector then viewSelector.hide() end
     activeWidgetKey = nil
     stopGrid()
 end
@@ -515,6 +517,247 @@ end
 -- Hook callback: SetActivePanel
 -- ============================================================================
 
+local selector = {}
+do
+    -- Two standalone instances of the Cosmetics tab button. They retain the
+    -- game's font, selected material, hover and sounds, without joining its
+    -- tab group or changing the meaning of the native Emote tab.
+    local TAB = "WBP_TabHeader_IconAndTextItem"
+    local CLICK = "BndEvt__" .. TAB .. "_TabHeaderButton_K2Node_ComponentBoundEvent_5_OnButtonClickedEvent__DelegateSignature"
+    -- Native SelectedBGImage extends ten units beyond the button on each
+    -- side. Preserve the Cosmetics group's own spacing between hit targets.
+    local WIDTH, HEIGHT, GAP = 112, 40, 18
+    local active
+
+    local function same(a, b)
+        return a and b and a:IsValid() and b:IsValid() and a:GetAddress() == b:GetAddress()
+    end
+
+    local function create(tree, class)
+        local cls = StaticFindObject("/Script/UMG." .. class)
+        assert(isValidObj(cls) and isValidObj(tree), "Missing " .. class .. " or widget tree")
+        local widget = StaticConstructObject(cls, tree)
+        assert(isValidObj(widget), "Could not construct " .. class)
+        return widget
+    end
+
+    local function button(parent, tree, row, left)
+        local player = parent:GetOwningPlayer()
+        local cls = StaticFindObject("/Game/Prometheus/UI/Shared/" .. TAB .. "." .. TAB .. "_C")
+        assert(cls and cls:IsValid() and player and player:IsValid(), "Cosmetics tab unavailable")
+        local library = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+        local item = library:Create(player, cls, nil)
+        assert(isValidObj(item), "Could not construct Cosmetics tab")
+        -- The tab's root is a CanvasPanel. Constrain its outer slot as well as
+        -- the inner SizeBox so the label scales in the same way as its siblings.
+        local box = create(tree, "SizeBox")
+        box:SetWidthOverride(WIDTH)
+        box:SetHeightOverride(HEIGHT)
+        box:AddChild(item)
+        local slot = row:AddChildToHorizontalBox(box)
+        if left then slot:SetPadding({Left=0, Top=0, Right=GAP, Bottom=0}) end
+        return item
+    end
+
+    local function style(item, text, selected)
+        local size = item.SelectedOverlay:GetParent()
+        size:SetMinDesiredWidth(WIDTH)
+        size:SetMaxDesiredWidth(WIDTH)
+        size:SetWidthOverride(WIDTH)
+        size:SetHeightOverride(HEIGHT)
+        -- Direct entry from the lobby can rebuild Slate after SetActivePanel.
+        -- PreConstruct copies this FText from S_IconAndTextHeaderEntry, so
+        -- supply both the rebuild source and the already-visible caption.
+        item.HeaderInfo = {Text_5_D80AFE444BF30EE2054C75807116B1BB=FText(text)}
+        local line = item.HeaderText:GetParent()
+        assert(line:GetChildrenCount() == 3 and same(line:GetChildAt(0), item.ContentImage),
+            "Unexpected Cosmetics tab content")
+        item.ContentImage:SetVisibility(1)
+        line:GetChildAt(1):SetVisibility(1) -- icon-to-label spacer
+        item.HeaderText:SetText(FText(text))
+        item:SetIsSelected(selected)
+    end
+
+    local function attach(parent, panel, useNew)
+        local tree = panel.WidgetTree
+        local content = not useNew and panel.EmoticonsTileView:GetParent()
+        local container = useNew and panel.StrikerNameText:GetParent() or content:GetParent()
+        assert(same(container:GetOuter(), tree), "Unexpected emote panel owner")
+        local count = container:GetChildrenCount()
+        local index = useNew and 2 or 0
+        if count == (useNew and 3 or 2) then
+            local row = container:GetChildAt(index)
+            assert(row:GetChildrenCount() == 2, "Unexpected emote header")
+            local new = row:GetChildAt(0):GetChildAt(0)
+            local vanilla = row:GetChildAt(1):GetChildAt(0)
+            assert(isValidObj(new) and isValidObj(vanilla) and new:GetClass():GetFName():ToString() == TAB .. "_C"
+                and vanilla:GetClass():GetFName():ToString() == TAB .. "_C", "Unexpected emote buttons")
+            -- PreConstruct may have run again on a pooled menu.
+            style(new, "New", useNew)
+            style(vanilla, "Vanilla", not useNew)
+            return new, vanilla
+        end
+        assert(count == (useNew and 2 or 1), "Unexpected emote layout")
+        if not useNew then
+            assert(same(container:GetChildAt(0), content) and container:IsA("/Script/UMG.VerticalBox")
+                and content:IsA("/Script/UMG.HorizontalBox"), "Unexpected native emote grid")
+        end
+
+        local row = create(tree, "HorizontalBox")
+        local new = button(parent, tree, row, true)
+        local vanilla = button(parent, tree, row, false)
+        local ok, err = pcall(function()
+            if useNew then
+                -- Fill only the free space after the portrait and striker name.
+                local slot = container:AddChildToHorizontalBox(row)
+                slot:SetSize({Value=1, SizeRule=1})
+                slot:SetHorizontalAlignment(3) -- right
+                slot:SetVerticalAlignment(2) -- center
+            else
+                local slot = container:AddChildToVerticalBox(row)
+                slot:SetHorizontalAlignment(3)
+                -- Match the New header's 18-unit inset and center in its
+                -- 42-unit portrait line, which starts 14 units from the top.
+                slot:SetPadding({Left=0, Top=15, Right=18, Bottom=12})
+            end
+            style(new, "New", useNew)
+            style(vanilla, "Vanilla", not useNew)
+            if not useNew then
+                -- Runtime UVerticalBox only appends. Move the intact native
+                -- equipment + tile row once, preserving its original fill slot.
+                container:AddChildToVerticalBox(content):SetSize({Value=1, SizeRule=1})
+            end
+        end)
+        if not ok then
+            row:RemoveFromParent()
+            error(err)
+        end
+        return new, vanilla
+    end
+
+    function selector.hide()
+        active = nil
+    end
+
+    function selector.show(parent, panel, useNew)
+        local new, vanilla = attach(parent, panel, useNew)
+        active = {
+            path=parent:GetFullName():match("^%S+ (.+)$"), owner=parent:GetAddress(),
+            panel=panel:GetAddress(), new=new:GetAddress(), vanilla=vanilla:GetAddress(),
+            useNew=useNew,
+        }
+    end
+
+    local function click(context, choose)
+        local current = active
+        if not current then return end
+        local sender = context:get()
+        local address = sender:GetAddress()
+        if address ~= current.new and address ~= current.vanilla then return end
+        local useNew = address == current.new
+        if useNew == current.useNew then return end
+
+        -- Also filter by the live owner and active panel. Hidden menus can
+        -- outlive the visit and this event name is shared by every tab.
+        local parent = StaticFindObject(current.path)
+        if not parent or not parent:IsValid() or parent:GetAddress() ~= current.owner
+            or not StaticFindObject("/Script/Engine.KismetSystemLibrary:IsValid")(H.GetKismetSystemLibrary(), parent)
+            then return end
+        local switcher = parent.CosmeticsPanelSwitcher
+        local native = parent.WBP_Panel_StrikerEmoticons
+        if not isValidObj(native) or not same(native:GetParent(), switcher) then return end
+        local shown = switcher:GetActiveWidget()
+        if not isValidObj(shown) or shown:GetAddress() ~= current.panel then return end
+        choose(parent, native, useNew)
+    end
+
+    function selector.init(choose)
+        RegisterCustomEvent(CLICK, function(context)
+            local ok, err = pcall(click, context, choose)
+            if not ok then log.log("[EmoteView] Switch failed: " .. tostring(err)) end
+        end)
+    end
+end
+
+local function showSelector(parent, panel, useNew)
+    if not viewSelector then return true end
+    local ok, err = pcall(viewSelector.show, parent, panel, useNew)
+    if not ok then log.log(PREFIX .. " view selector unavailable: " .. tostring(err)) end
+    return ok
+end
+
+local function activate(parent, native, useNew, clicked)
+    local panel, ref = native, nil
+    if useNew then
+        panel, ref = getOrConstructInstance(parent, native)
+        if not panel then
+            -- An absent cooked widget must leave the native grid usable.
+            if not clicked then
+                leaveEmotes()
+                showSelector(parent, native, false)
+            end
+            return
+        end
+    end
+
+    -- Prepare the return switch before leaving the current view. A failed
+    -- mount on an unfamiliar layout must not strand the player there.
+    if not showSelector(parent, panel, useNew) and clicked then return end
+    if useNew then
+        -- Native routing precedes OnUIDataSet during a striker change. Only
+        -- read the parent on first visit or after editing in Vanilla.
+        if not widgetCharacterByKey[ref.key] then
+            local character = parent.UIData
+            local reactions = character and catalog.getReactionsForCharacter(character) or nil
+            pushStrikerContext(panel, character, reactions)
+        end
+        pushOwnedEmotesOnce(panel, ref)
+    end
+
+    -- The normal native tab click has already activated Vanilla. For all
+    -- other transitions use the original router and suppress our own hook.
+    if useNew or clicked then
+        inRedirect = true
+        local ok, err = pcall(function()
+            parent:SetActivePanel(panel)
+            if viewSelector then
+                assert(parent.CosmeticsPanelSwitcher:GetActiveWidget():GetAddress() == panel:GetAddress(),
+                    "Emote panel did not activate")
+            end
+        end)
+        inRedirect = false
+        if not ok then
+            if useNew then
+                leaveEmotes()
+                showSelector(parent, native, false)
+            elseif clicked then
+                showSelector(parent, parent.CosmeticsPanelSwitcher:GetActiveWidget(), true)
+            end
+            log.log(PREFIX .. " redirect FAILED: " .. tostring(err))
+            return
+        end
+    end
+    if not useNew then
+        stopGrid()
+        activeWidgetKey = nil
+        if clicked then
+            -- The native panel can miss the reactions change while hidden.
+            -- Run its normal redraw after activation. On automatic entry,
+            -- OnUIDataSet still needs to supply the newly selected striker.
+            local ok, err = pcall(function() native:UpdateEquippedEmoticons() end)
+            if not ok then log.log(PREFIX .. " native slot refresh failed: " .. tostring(err)) end
+        end
+        local cached = osplusInstancesByParent[widgetKey(parent)]
+        if cached then
+            widgetCharacterByKey[cached.key], widgetSelectedEmoteIdByKey[cached.key] = nil, nil
+        end
+    end
+    if clicked then
+        preferNew = useNew
+        if M.onViewChanged then pcall(M.onViewChanged, useNew) end
+    end
+end
+
 local function onSetActivePanelFire(...)
     if inRedirect then return end
 
@@ -546,35 +789,7 @@ local function onSetActivePanelFire(...)
         return
     end
 
-    local osplusWidget, ref = getOrConstructInstance(self_, panel)
-    if not osplusWidget then
-        log.log(PREFIX .. " redirect SKIPPED: could not get OSPlus widget")
-        return
-    end
-
-    -- Striker switch fires SetActivePanel BEFORE OnUIDataSet, so self_.UIData
-    -- here is the PREVIOUS striker's. Pushing context now would flash the old
-    -- data into the widget for one frame before OnUIDataSet corrects it. Skip
-    -- the context push if we already pushed for this widget — OnUIDataSet owns
-    -- subsequent updates. The first-visit case (no cached character yet) still
-    -- pushes here so the widget isn't blank on opening.
-    local wkey = widgetKey(osplusWidget)
-    if wkey and not widgetCharacterByKey[wkey] then
-        local character = nil
-        pcall(function() character = self_.UIData end)
-        local reactions = character and catalog.getReactionsForCharacter(character) or nil
-        pushStrikerContext(osplusWidget, character, reactions)
-    end
-    pushOwnedEmotesOnce(osplusWidget, ref)
-
-    log.log(PREFIX .. " redirecting native Emoticons → OSPlus widget")
-    inRedirect = true
-    local ok, err = pcall(function() self_:SetActivePanel(osplusWidget) end)
-    inRedirect = false
-    if not ok then
-        leaveEmotes()
-        log.log(string.format("%s redirect FAILED: %s", PREFIX, tostring(err)))
-    end
+    activate(self_, panel, preferNew, false)
 end
 
 -- ============================================================================
@@ -589,6 +804,7 @@ end
 -- catch it (per ue4ss-registerhook-vs-registercustomevent.md); OnUIDataSet
 -- is the pure-BP override entry point sub-tabs use, which we CAN catch.
 local function onSetUIDataFire(...)
+    if not preferNew then return end
     local n = select("#", ...)
     if n < 2 then return end
 
@@ -632,6 +848,7 @@ end
 -- catalog.equipEmoticonToSlot. Refresh-after-equip re-pushes striker context
 -- so the equipped row reflects the new state (option (a) from the spec).
 local function onEmoteEquipRequestedFire(...)
+    if not preferNew then return end
     local n = select("#", ...)
     if n < 3 then return end
 
@@ -762,6 +979,7 @@ pushSelectedEmoteDetails = function(widget, emoteIdStr)
 end
 
 local function onEmoteSelectedFire(...)
+    if not preferNew then return end
     local n = select("#", ...)
     if n < 2 then return end
 
@@ -780,7 +998,17 @@ end
 -- Init
 -- ============================================================================
 
-function M.init()
+function M.init(useNew)
+    preferNew = useNew ~= false
+    -- Legacy Practice overrides can still be paired with a base main.lua
+    -- that supplies no persistent preference.
+    if useNew ~= nil then
+        local ok, err = pcall(selector.init, function(parent, native, new)
+            activate(parent, native, new, true)
+        end)
+        if ok then viewSelector = selector
+        else log.log(PREFIX .. " view switch unavailable: " .. tostring(err)) end
+    end
     i18n.onLocaleChanged(refreshLocalizedWidgets)
     i18n.init()
 
@@ -800,7 +1028,7 @@ function M.init()
     -- instead so closing Customize also stops an unfinished grid.
     pcall(RegisterHook, "/Script/OdyUI.OdyUIRouter:OnMenuDisplayStateChanged", function() end,
         function(_, menu, _, state)
-            if not activeWidgetKey then return end
+            if not activeWidgetKey and not viewSelector then return end
             local ok, closed = pcall(function()
                 return state:get() == 0 and widgetKey(menu:get()):match("^WBP_Menu_Striker_C ")
             end)

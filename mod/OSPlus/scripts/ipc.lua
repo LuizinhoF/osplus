@@ -205,7 +205,6 @@ function M.readInbox()
             end
         else]]
         if msg and msg.type == "chat" and msg.sender and msg.text then
-            log.log("[IPC] Remote chat: " .. tostring(msg.sender) .. ": " .. tostring(msg.text))
             if M.onChatReceived then
                 M.onChatReceived(msg.sender, msg.text, msg.audience, msg.targetTeam)
             end

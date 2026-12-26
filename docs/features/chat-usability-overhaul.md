@@ -11,6 +11,16 @@
 
 ---
 
+## Match chat preference (local build)
+
+Open **Esc → Settings → Gameplay → Enable in-game chat**. In Brazilian Portuguese the option is **Configurações → Jogabilidade → Ativar chat na partida**. Chat starts enabled. Turning it off leaves the room, hides the feed, discards pending text and silences shortcuts and notifications. Native messages and other OSPlus features remain available.
+
+Turning chat back on in the same match restores earlier messages when you open chat, without replaying notifications. Messages sent while chat is off are skipped. History stays in memory and clears on match end, a different match seed or map travel. Only the preference is saved to disk by the settings control.
+
+The setting uses the game's On/Off controls and the row layout immediately after Abilities Visual in `WBP_SettingsHub_C.BigMainGrid`. Lua reads the two controls while Settings is open and once on close. The shared navigation callback stays active when chat is off. The choice is stored with the [emote view](emote-loadout-ui-improvement.md#emote-view-preference-local-build) in `%LOCALAPPDATA%\OSPlus\preferences.json` and applies across matches.
+
+The local client registered Settings navigation and left the chat room on disable. Offline fixtures also cover menu reuse, focus, locale changes, late messages, switching mid-match and preference recovery. Check history restoration and silent re-entry in-game.
+
 ## Brief
 
 **Problem.** The current in-match chat is difficult to operate and visually heavy. Opening and closing it does not feel reliable, it can remain above the game's Escape/settings screen, it gives no persistent indication of the selected recipient, channel selection depends on slash commands, and presence, history, and input are packed into one narrow panel.

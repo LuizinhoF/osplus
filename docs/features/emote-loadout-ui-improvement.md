@@ -11,6 +11,14 @@
 
 ---
 
+## Emote view preference (local build)
+
+Use **New / Vanilla** on **Strikers → Cosmetics → Emote**. **New** opens the searchable OSPlus panel by default. **Vanilla** opens the original game panel with its own grid and drag behavior. Each view uses the game's Cosmetics tab buttons at the upper right. Both read the same native equipped slots. Changing views does not equip anything. The original panel displays the native catalog only.
+
+The selection applies to all strikers and persists alongside [match chat](chat-usability-overhaul.md#match-chat-preference-local-build) in `%LOCALAPPDATA%\OSPlus\preferences.json`. Vanilla skips constructing the OSPlus widget on entry and stops any pending grid work on switch. Returning to New refreshes the equipped row for the current striker. Switching to Vanilla calls the native `UpdateEquippedEmoticons()` after the panel activates to pick up changes made in New.
+
+The game's tab widget reads its label from `HeaderInfo` during `PreConstruct`. Direct entry from the lobby can run that step after panel activation. The selector supplies both its live caption and the data for that rebuild. Offline fixtures cover this order, switching with edits in both directions, partial grid loads, travel and failed activation. Recheck direct lobby entry and native slot refresh in-game after the fixes.
+
 ## PoC complete — 2026-05-17
 
 End-to-end override mechanism validated in-game. The R1/R2/R3 framing from the 2026-05-02 evening update is now superseded — the actual production mechanism is the routing-layer hook documented in ADR 0004's 2026-05-16 revision and the [tab routing learning](../learnings/customize-page-tab-routing-architecture.md).

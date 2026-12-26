@@ -153,6 +153,226 @@ function verify()
 end
 """
 
+VIEW = r"""
+local tabClass="WBP_TabHeader_IconAndTextItem_C"
+local clickEvent="BndEvt__WBP_TabHeader_IconAndTextItem_TabHeaderButton_K2Node_ComponentBoundEvent_5_OnButtonClickedEvent__DelegateSignature"
+local find=StaticFindObject
+function StaticFindObject(path)
+    if path==parent.name then return parent end
+    if path=="/Game/Prometheus/UI/Shared/WBP_TabHeader_IconAndTextItem."..tabClass then
+        return obj(tabClass,path)
+    end
+    if path=="/Script/UMG.HorizontalBox" or path=="/Script/UMG.SizeBox" then return obj("Class",path) end
+    if missing and path:find("WBP_OSPlusEmoteLoadout",1,true) then return end
+    return find(path)
+end
+function FText(t) return t end
+local function node(kind,tree)
+    local n=obj(kind,kind)
+    n.children={}
+    function n:GetParent()return self.parent end
+    function n:GetOuter()return tree end
+    function n:GetChildAt(i)return self.children[i+1] end
+    function n:GetChildrenCount()return #self.children end
+    function n:IsA(c)return self.class==c end
+    function n:RemoveFromParent()
+        if self.parent then
+            local siblings=self.parent.children
+            for i,v in ipairs(siblings) do if v==self then table.remove(siblings,i) break end end
+            self.parent=nil
+        end
+    end
+    function n:AddChild(child)
+        child:RemoveFromParent()
+        table.insert(self.children,child)
+        child.parent=self
+        child.slot={SetPadding=function(s,p)s.padding=p end,SetSize=function(s,v)s.fill=v.SizeRule end,
+            SetHorizontalAlignment=function(s,v)s.h=v end,SetVerticalAlignment=function(s,v)s.v=v end}
+        return child.slot
+    end
+    n.AddChildToHorizontalBox=n.AddChild
+    n.AddChildToVerticalBox=n.AddChild
+    function n:SetMinDesiredWidth(v)self.min=v end
+    function n:SetMaxDesiredWidth(v)self.max=v end
+    function n:SetWidthOverride(v)self.width=v end
+    function n:SetHeightOverride(v)self.height=v end
+    function n:SetVisibility(v)self.visibility=v end
+    function n:SetIsSelected(v)self.selected=v end
+    function n:SetText(v)self.text=v end
+    return n
+end
+function StaticConstructObject(kind,tree) assert(kind and tree) return node(kind.name,tree) end
+local library=StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+local create=library.Create
+tabCount=0
+function library:Create(player,cls)
+    if cls.class~=tabClass then
+        local w=create()
+        w.WidgetTree=obj("WidgetTree","NewTree")
+        w.StrikerNameText=node("TextBlock")
+        header=node("/Script/UMG.HorizontalBox",w.WidgetTree)
+        header:AddChild(node("Portrait"))
+        header:AddChild(w.StrikerNameText)
+        return w
+    end
+    tabCount=tabCount+1
+    local t=node(tabClass)
+    t.HeaderInfo={Text_5_D80AFE444BF30EE2054C75807116B1BB=""}
+    function t:PreConstruct()
+        self.HeaderText:SetText(self.HeaderInfo.Text_5_D80AFE444BF30EE2054C75807116B1BB)
+    end
+    t.SelectedOverlay=node("Overlay")
+    node("SizeBox"):AddChild(t.SelectedOverlay)
+    t.ContentImage=node("Image")
+    t.HeaderText=node("TextBlock")
+    local strip=node("HorizontalBox")
+    strip:AddChild(t.ContentImage)
+    strip:AddChild(node("Spacer"))
+    strip:AddChild(t.HeaderText)
+    return t
+end
+panel.WidgetTree=obj("WidgetTree","NativeTree")
+nativeRoot=node("/Script/UMG.VerticalBox",panel.WidgetTree)
+nativeContent=node("/Script/UMG.HorizontalBox",panel.WidgetTree)
+panel.EmoticonsTileView=node("TileView")
+nativeContent:AddChild(node("ScaleBox"))
+nativeContent:AddChild(panel.EmoticonsTileView)
+nativeRoot:AddChild(nativeContent)
+parent.CosmeticsPanelSwitcher=switcher
+parent.WBP_Panel_StrikerEmoticons=panel
+function switcher:GetActiveWidget()return parent.active end
+nativeRefreshes=0
+function panel:UpdateEquippedEmoticons(...)
+    assert(select("#",...)==0 and switcher:GetActiveWidget()==self)
+    nativeRefreshes=nativeRefreshes+1
+    if failNativeRefresh then error("native refresh unavailable") end
+    nativeSlots={}
+    for i=1,7 do nativeSlots[i]=equipped[i] end
+end
+function parent:SetActivePanel(w)
+    if reject==w then return end
+    self.active=w
+    events.SetActivePanel(param(self),param(w))
+end
+function open()parent:SetActivePanel(panel)end
+function close()parent:SetActivePanel(other)end
+function buttons(isNew)
+    local row=isNew and header:GetChildAt(2) or nativeRoot:GetChildAt(0)
+    assert(row.slot.h==3 and row:GetChildrenCount()==2)
+    assert(row:GetChildAt(0).slot.padding.Right==18)
+    if isNew then assert(row.slot.fill==1 and row.slot.v==2)
+    else assert(row.slot.padding.Right==18 and row.slot.padding.Top==15) end
+    local new,vanilla=row:GetChildAt(0):GetChildAt(0),row:GetChildAt(1):GetChildAt(0)
+    assert(new.HeaderText.text=="New" and vanilla.HeaderText.text=="Vanilla")
+    assert(new.selected==isNew and vanilla.selected==not isNew)
+    for _,item in ipairs({new,vanilla}) do
+        assert(item.ContentImage.visibility==1 and item.HeaderText:GetParent():GetChildAt(1).visibility==1)
+        assert(item:GetParent().height==40 and item:GetParent().width==112)
+    end
+    return new,vanilla
+end
+function click(button)events[clickEvent](param(button))end
+saved={}
+function start(isNew)
+    require("localization").init()
+    local loadout=require("emote_loadout")
+    loadout.onViewChanged=function(v)saved[#saved+1]=v end
+    loadout.init(isNew)
+    open()
+end
+"""
+
+VIEW_CASES = {
+    "direct lobby return rebuilds both captions after the tab has already routed": """
+        start(false)
+        for _,isNew in ipairs({false,true}) do
+            local a,b=buttons(isNew)
+            leave() open()
+            -- Direct entry can run the native PreConstruct after SetActivePanel.
+            a:PreConstruct() b:PreConstruct()
+            buttons(isNew)
+            click(isNew and b or a)
+            assert(parent.active==(isNew and panel or widget))
+        end
+        assert(tabCount==4 and #saved==2)
+    """,
+    "Vanilla refreshes the seven equipped slots after edits in New without re-equipping": """
+        start(true)
+        local _,vanilla=buttons(true)
+        local writes=0
+        local assign=catalog.equipEmoticonToSlot
+        function catalog.equipEmoticonToSlot(...)
+            writes=writes+1
+            return assign(...)
+        end
+        equip(ids[1],1) equip(ids[2],7)
+        assert(writes==2 and nativeRefreshes==0)
+        reject=panel click(vanilla) assert(nativeRefreshes==0)
+        reject=nil click(vanilla)
+        assert(nativeRefreshes==1 and nativeSlots[1]==owned[1] and nativeSlots[7]==owned[2])
+        for i=1,7 do assert(nativeSlots[i]==equipped[i]) end
+        close() open() assert(nativeRefreshes==1 and writes==2)
+    """,
+    "a failed native redraw leaves the accepted panel switch usable": """
+        start(true)
+        local _,vanilla=buttons(true)
+        failNativeRefresh=true click(vanilla)
+        assert(parent.active==panel and saved[1]==false and nativeRefreshes==1)
+        local new=buttons(false) click(new)
+        assert(saved[2] and parent.active==widget)
+    """,
+    "switch while loading, equip in Vanilla, return to the current striker": """
+        start(true)
+        local new,vanilla=buttons(true)
+        click(new) assert(#saved==0 and not paused)
+        click(vanilla) tick()
+        assert(parent.active==panel and paused and #saved==1 and saved[1]==false,message)
+        assert(nativeRoot:GetChildAt(1)==nativeContent and nativeContent.slot.fill==1)
+        local useNew,stay=buttons(false)
+        click(stay) click(new) assert(#saved==1)
+        local prev=slots[1]
+        equipped[1]=owned[3] parent.UIData=item("Second")
+        events.OnUIDataSet(param(parent),param(parent.UIData))
+        equip(ids[4],1) assert(equipped[1]==owned[3] and slots[1]==prev)
+        lang("pt-BR") click(useNew)
+        assert(#saved==2 and saved[2] and parent.active==widget and title=="Second",message)
+        assert(slots[1]==ids[3] and hint=="Pesquisar emotes")
+        drain() verify()
+    """,
+    "Vanilla startup avoids grid work, navigation and travel discard stale clicks": """
+        start(false)
+        assert(parent.active==panel and widget==nil and calls==0 and paused)
+        local new=buttons(false)
+        close() click(new) assert(parent.active==other and not widget)
+        open() leave() click(new) assert(parent.active==panel and not widget)
+        open() travel() click(new) assert(not widget and #saved==0)
+        open() click(new) assert(parent.active==widget and saved[1]==true,message)
+    """,
+    "pooled header rebuilds, unrelated tabs, repeat changes and shared slot identity": """
+        start(true) drain()
+        local a,b=buttons(true)
+        click(other) assert(#saved==0)
+        a.HeaderText.text="" close() open() buttons(true)
+        for i=1,8 do
+            click(b) assert(parent.active==panel)
+            local useNew=buttons(false) click(useNew) assert(parent.active==widget)
+        end
+        assert(tabCount==4 and #saved==16 and clears==1)
+        assert(nativeRoot:GetChildrenCount()==2 and nativeRoot:GetChildAt(1)==nativeContent)
+        assert(header:GetChildrenCount()==3 and header:GetChildAt(1)==widget.StrikerNameText)
+    """,
+    "missing or changed widgets keep the working view and do not save a failed switch": """
+        missing=true start(false)
+        local new=buttons(false)
+        click(new) assert(not widget and #saved==0 and parent.active==panel)
+        missing=false click(new) assert(saved[1] and parent.active==widget)
+        local _,vanilla=buttons(true)
+        reject=panel click(vanilla) assert(#saved==1 and parent.active==widget)
+        reject=nil click(vanilla) assert(saved[2]==false and parent.active==panel)
+        header.children[4]=other click(new) assert(#saved==2 and parent.active==panel)
+    """,
+}
+
 CASES = {
     "equip feedback follows accepted assignments, never refreshes": """
         local cues={}
@@ -256,6 +476,7 @@ def fixture(scripts=SCRIPTS):
 
 
 if __name__ == "__main__":
+    CASES.update({name: VIEW + case for name, case in VIEW_CASES.items()})
     results = {}
     for name, case in CASES.items():
         try:
