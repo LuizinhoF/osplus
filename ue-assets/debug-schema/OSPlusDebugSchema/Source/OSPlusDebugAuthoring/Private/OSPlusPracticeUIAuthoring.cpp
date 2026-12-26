@@ -1024,8 +1024,13 @@ bool NewGameInputParameters(UK2Node_CallFunction* Mode)
     if(!GameInputShape(Mode)||Mode->FunctionReference.GetMemberName()!=TEXT("SetInputMode_GameAndUIEx")) return false;
     auto* Focus=Mode->FindPin(TEXT("InWidgetToFocus")); auto* Lock=Mode->FindPin(TEXT("InMouseLockMode"));
     auto* Hide=Mode->FindPin(TEXT("bHideCursorDuringCapture")); auto* Flush=Mode->FindPin(TEXT("bFlushInput"));
+    // The desktop seed always flushes. In the final overlay only a modal
+    // handoff should clear held movement and ability keys.
+    auto* Policy=Flush&&Flush->LinkedTo.Num()==1?Cast<UK2Node_CallFunction>(Flush->LinkedTo[0]->GetOwningNode()):nullptr;
+    const bool FlushOnClose=Policy?Policy->FunctionReference.GetMemberName()==TEXT("OSPlus_ModalInput"):
+        Flush&&Flush->LinkedTo.IsEmpty()&&Flush->DefaultValue==TEXT("true");
     return Focus&&Focus->LinkedTo.IsEmpty()&&!Focus->DefaultObject&&Lock&&Lock->LinkedTo.IsEmpty()&&Lock->DefaultValue==TEXT("LockAlways")&&
-        Hide&&Hide->LinkedTo.IsEmpty()&&Hide->DefaultValue==TEXT("false")&&Flush&&Flush->LinkedTo.IsEmpty()&&Flush->DefaultValue==TEXT("true");
+        Hide&&Hide->LinkedTo.IsEmpty()&&Hide->DefaultValue==TEXT("false")&&FlushOnClose;
 }
 void InspectionTree(UWidgetBlueprint* Picker)
 {

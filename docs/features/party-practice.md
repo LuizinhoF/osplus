@@ -19,6 +19,12 @@ shortcuts. The host can open **Drills** directly or from Set up, choose an
 opponent and mark their position. Only a confirmed placement applies a
 recipe to the new bot. Review the arrangement and press **Start**.
 
+While play continues, you can move and use keyboard abilities in **My striker**
+and **Find match**, and after clicking the cooldown, energy or Core controls.
+Click **Search** to type. Press **Enter** or click another control to resume
+keyboard play. **Esc** still backs out of the panel. **Set up** and bot editing
+keep their existing keyboard controls.
+
 - **Strike rally** attempts a return to the host on each fresh entry into
   Strike range. The bot observes the normal cooldown.
 - **Read the angle** varies returns after 125 ms when still in range.

@@ -604,6 +604,7 @@ namespace PracticeBotUI {
 #include "OSPlusPracticeUINavigation.inl"
 #include "OSPlusPracticeUICards.inl"
 #include "OSPlusPracticeUILaunch.inl"
+#include "OSPlusPracticeUIInput.inl"
 }
 
 FString UOSPlusPracticeBotUIAuthoringLibrary::AddPracticeOverlayUI()
@@ -621,6 +622,7 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::AddPracticeOverlayUI()
     for(const TCHAR* N:{TEXT("MarkerPoint"),TEXT("MarkerFrom")})EnsureState(C,N,Type(UEdGraphSchema_K2::PC_Struct,TBaseStructure<FVector>::Get()));EnsureState(C,TEXT("MarkerKind"),Int());EnsureState(C,TEXT("MarkerStepIndex"),Int());
     auto* Tile=LoadObject<UWidgetBlueprint>(nullptr,TEXT("/Game/Mods/OSPlusPracticeUI/WBP_PracticeTile.WBP_PracticeTile"));
     if(!Tile||!Compile(P,Errors)||!PracticeDockTiles(P,Tile,Errors)||!SequenceRow(P,R,Errors)||!InspectorRow(R,Errors)||!SequenceDrag::Build(P,R,Errors)||!OverlayChoiceItem(C,Errors)||!Compile(C,Errors)||!OverlayFunctions(P,R,C,Errors)||!OverlayBindings(P,Errors)||!InspectorFunctions(P,R,C,Errors)||!InspectorBindings(P,C,Errors)||!PracticeDockGraphs(P,Errors)||!Training::Graphs(P,Errors)||!Access::Graphs(P,Tile,Errors)||!Behavior::Graphs(P,Errors)||!PracticeNav::Graphs(P,Errors)||!PresetCards::Graphs(P,Errors)||!TrialLaunch::Graphs(P,Errors)||!Compile(P,Errors))return TEXT("ERROR overlay graphs: ")+Errors;
+    if(!PracticeInput::Build(P,Tile,Errors))return TEXT("ERROR Practice input: ")+Errors;
     if(!PracticeFeedback::Build(Tile,Errors)||!PracticeFeedback::Build(R,Errors)||!PracticeFeedback::Build(P,Errors))return TEXT("ERROR Practice feedback: ")+Errors;
     const FString Tested=TestPracticeOverlayUI();if(!Tested.StartsWith(TEXT("PASS")))return Tested;
     if(!Save(P)||!Save(R)||!Save(C)||!Save(Tile))return TEXT("ERROR saving Practice overlay widgets");return TEXT("PASS: floating Practice HUD, shared setup roster and generation-safe sequence editor saved; ")+Tested;
@@ -635,6 +637,7 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::TestPracticeOverlayUI()
     for(auto* WidgetBP:{P,R,FeedbackTile,FeedbackHome})
         if(!PracticeFeedback::Verify(WidgetBP,Errors))return TEXT("ERROR Practice feedback readback: ")+Errors;
     auto Check=[&](bool Value,const TCHAR* Message){if(Value)++Passed;else Errors+=FString(Message)+TEXT("; ");};
+    PracticeInput::Verify(P,FeedbackTile,Check);
     auto* W=NewObject<UUserWidget>(GetTransientPackage(),P->GeneratedClass);if(!W||!W->Initialize())return TEXT("ERROR overlay fixture initialization");
     auto B=[&](const TCHAR* N,bool V){auto* F=FindFProperty<FBoolProperty>(P->GeneratedClass,N);if(F)F->SetPropertyValue_InContainer(W,V);else Errors+=FString(TEXT("missing bool "))+N;};
     auto I=[&](const TCHAR* N,int32 V){auto* F=FindFProperty<FIntProperty>(P->GeneratedClass,N);if(F)F->SetPropertyValue_InContainer(W,V);else Errors+=FString(TEXT("missing int "))+N;};

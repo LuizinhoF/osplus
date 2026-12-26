@@ -552,8 +552,8 @@ function M.inputBlocked(world, pc, menuAction)
         if nativeInputBlocked(world, pc) then return true end
         local widget = livePicker(world, pc)
         if not valid(widget) then return menuAction ~= nil end
-        -- Open panels use UI-only input. Never steal a chord from search,
-        -- rename, timing fields or the pending click to place a bot.
+        -- Practice shortcuts stay off while a panel is open, even when
+        -- normal movement and abilities are available behind it.
         if widget.IsOpen == true or widget.BotPlacing == true or widget.OpenRequestReady == true
             or widget.OverlayPresetBusy == true then return true end
         -- A Start/Retry shortcut must not overtake a pending UI change.
@@ -911,8 +911,8 @@ local function mount(ctx)
         assert(valid(slot), "Practice HUD attachment did not return a canvas slot")
         slot:SetAnchors({Minimum={X=0,Y=0}, Maximum={X=1,Y=1}})
         -- The picker owns its panel margins and an open-only outside-click
-        -- surface. Keep that surface over the whole HUD so focus cannot escape
-        -- to native controls while the panel remains open.
+        -- surface. Cover the HUD so a click that dismisses a panel cannot
+        -- also activate an underlying control.
         slot:SetOffsets({Left=0,Top=0,Right=0,Bottom=0})
         slot:SetAlignment({X=0,Y=0})
         slot:SetAutoSize(false)
@@ -1604,7 +1604,7 @@ local function tick()
             if problem ~= lastContextProblem then provider.log("UI session unavailable: " .. problem) end
             lastContextProblem = problem
         else lastContextProblem = nil end
-        -- Release UIOnly if this still-current picker owns focus. A new world,
+        -- Release this picker's input mode if it still owns focus. A new world,
         -- controller or native focus owner never receives restoration calls.
         if state then retireCurrent(world, pc, true) end
         return
