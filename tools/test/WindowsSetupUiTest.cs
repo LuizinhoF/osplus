@@ -55,6 +55,7 @@ internal static class WindowsSetupUiTest
         string id = culture + "-" + scenario;
         Thread.CurrentThread.CurrentUICulture = CultureInfo.GetCultureInfo(culture);
         bool recovery = scenario == "recovery" || scenario == "leftovers";
+        bool runtimeChoice = scenario == "Newer" || scenario == "Older" || scenario == "Unknown";
         string installed = scenario == "install" || scenario == "leftovers" ? "" :
             scenario == "recovery" ? "0.3.0" : scenario == "downgrade" ? "999.0.0"
             : scenario == "reinstall" ? version : scenario == "legacy" ? "0.4.1" : "0.5.0";
@@ -65,7 +66,7 @@ internal static class WindowsSetupUiTest
         Exception failure = null;
         using (var started = new ManualResetEvent(false))
         using (var release = new ManualResetEvent(false))
-        using (var form = new SetupForm(version, folders, dir => installed, (dir, removing, runtime, data, progress, approval) => {
+        using (var form = new SetupForm(version, folders, dir => installed, (dir, removing, runtime, data, progress, approval, runtimeApproval) => {
             int attempt = Interlocked.Increment(ref runs);
             started.Set();
             if (!release.WaitOne(5000)) throw new TimeoutException("Wizard did not finish the busy-state check");
@@ -73,6 +74,20 @@ internal static class WindowsSetupUiTest
                 throw new Exception("Unexpected setup request");
             string expected = scenario == "language" ? (culture == "pt-BR" ? "en-US" : "pt-BR") : culture;
             if (Thread.CurrentThread.CurrentUICulture.Name != expected) throw new Exception("Wrong worker culture");
+            if (runtimeChoice)
+            {
+                if (attempt <= 2)
+                {
+                    Check(approval == null && runtimeApproval == null, "Reused runtime approval");
+                    throw new RuntimeChoiceRequiredException("choice-" + attempt, scenario,
+                        scenario == "Newer" ? "4.0.0" : "3.0.1", "3.0.1-946-g265115c0");
+                }
+                Check(runtimeApproval == (scenario == "Older" ? "Replace-choice-2" : "Keep-choice-2"), "Wrong runtime choice");
+                if (scenario == "Unknown" && attempt == 3) throw new RecoveryRequiredException("files", "Mods/OSPlus/Scripts/main.lua");
+                Check(approval == (scenario == "Unknown" ? "files" : null), "Missing file review");
+                return "";
+            }
+            Check(runtimeApproval == null, "Unexpected runtime approval");
             if (approval != (recovery && attempt == 3 ? "plan-2" : null))
                 throw new Exception("Missing or stale approval");
             if (recovery && attempt <= 2)
@@ -136,6 +151,35 @@ internal static class WindowsSetupUiTest
                         WaitForPage(primary);
                         Check(runs == 1, "Unexpected operation count");
                         var details = form.Controls.OfType<TextBox>().Single(t => t.ReadOnly);
+                        if (runtimeChoice)
+                        {
+                            var replace = (RadioButton)form.Controls["Replace"];
+                            var keep = (RadioButton)form.Controls["Keep"];
+                            Check(replace.Visible && keep.Visible == (scenario != "Older"), "Wrong UE4SS options");
+                            Check(!primary.Enabled && !replace.Checked && !keep.Checked && form.AcceptButton == null &&
+                                form.ActiveControl == cancel, "Unsafe default UE4SS choice");
+                            Check(replace.Text.Contains(culture == "pt-BR" ? "travar" : "crash"), "Missing replacement warning");
+                            if (keep.Visible) Check(keep.Text.Contains(culture == "pt-BR" ? "instável" : "unstable"), "Missing stability warning");
+                            Capture(form, id + "-choice");
+                            replace.Checked = true;
+                            Check(primary.Enabled, "Replace unavailable");
+                            Escape(form);
+                            Check(form.Visible && runs == 1 && !replace.Visible, "Escape must decline replacement");
+                            primary.PerformClick();
+                            WaitForPage(primary);
+                            Check(!primary.Enabled && !replace.Checked && !keep.Checked && runs == 2, "Stale runtime selection");
+                            (scenario == "Older" ? replace : keep).Checked = true;
+                            Capture(form, id + "-selected");
+                            primary.PerformClick();
+                            WaitForPage(primary);
+                            if (scenario == "Unknown")
+                            {
+                                Check(details.Visible && form.ActiveControl == cancel, "Missing combined file recovery");
+                                primary.PerformClick();
+                                WaitForPage(primary);
+                            }
+                            Check(runs == (scenario == "Unknown" ? 4 : 3), "Unexpected runtime operation count");
+                        }
                         if (recovery)
                         {
                             Capture(form, id + "-confirm");
@@ -189,7 +233,8 @@ internal static class WindowsSetupUiTest
             using (File.Open(Path.Combine(Game, "OmegaStrikers.exe"), FileMode.CreateNew)) { }
             foreach (string language in new[] { "en-US", "pt-BR" })
                 foreach (string scenario in new[] { "install", "remove", "warning", "error", "cancel", "browse",
-                    "multiple", "downgrade", "legacy", "reinstall", "language", "recovery", "leftovers" })
+                    "multiple", "downgrade", "legacy", "reinstall", "language", "recovery", "leftovers",
+                    "Older", "Newer", "Unknown" })
                     CheckScenario(args[0], language, scenario);
             Console.WriteLine(checks + " isolated wizard assertions passed.");
             return 0;

@@ -8,6 +8,26 @@ using System.Windows.Forms;
 
 namespace OSPlus.Setup
 {
+    internal delegate string SetupAction(string game, bool uninstall, bool removeRuntime, bool removeData,
+        Action<string> progress, string recoveryToken, string runtimeApproval);
+
+    internal sealed class RuntimeChoiceRequiredException : Exception
+    {
+        public string Token { get; private set; }
+        public string Kind { get; private set; }
+        public string Installed { get; private set; }
+        public string Bundled { get; private set; }
+
+        public RuntimeChoiceRequiredException(string token, string kind, string installed, string bundled)
+            : base("Choose how to handle the installed UE4SS version.")
+        {
+            Token = token;
+            Kind = kind;
+            Installed = installed;
+            Bundled = bundled;
+        }
+    }
+
     internal sealed class RecoveryRequiredException : Exception
     {
         public string Token { get; private set; }
@@ -21,7 +41,7 @@ namespace OSPlus.Setup
 
     internal sealed class SetupForm : Form
     {
-        enum Page { Choose, Remove, Recovery, Running, Finished, Failed }
+        enum Page { Choose, Remove, Runtime, Recovery, Running, Finished, Failed }
 
         static readonly Color Navy = Color.FromArgb(17, 28, 48);
         static readonly Color Ink = Color.FromArgb(10, 19, 35);
@@ -34,24 +54,26 @@ namespace OSPlus.Setup
         readonly float scale;
         readonly string version;
         readonly Func<string, string> installedVersion;
-        readonly Func<string, bool, bool, bool, Action<string>, string, string> run;
+        readonly SetupAction run;
 
         readonly Label title, summary, folderLabel, status, tip;
         readonly Control folder;
         readonly TextBox details;
         readonly CheckBox runtime, data;
+        readonly RadioButton replace, keep;
         readonly ProgressBar bar;
         readonly Button language, browse, remove, primary, secondary;
         Page page;
         bool pt, uninstall;
-        string selectedFolder, currentVersion, recoveryToken;
+        string selectedFolder, currentVersion, recoveryToken, runtimeApproval;
+        RuntimeChoiceRequiredException runtimeRequest;
 
         public SetupForm(string version, string[] gameFolders, Func<string, string> installedVersion,
-            Func<string, bool, bool, bool, Action<string>, string, string> run)
+            SetupAction run)
             : this(version, gameFolders, installedVersion, run, null) { }
 
         internal SetupForm(string version, string[] gameFolders, Func<string, string> installedVersion,
-            Func<string, bool, bool, bool, Action<string>, string, string> run, Func<string, string> pickFolder)
+            SetupAction run, Func<string, string> pickFolder)
         {
             this.version = version;
             this.installedVersion = installedVersion;
@@ -105,6 +127,10 @@ namespace OSPlus.Setup
             });
             runtime = Place(new CheckBox { TabIndex = 0 }, 32, 196, 550, 40);
             data = Place(new CheckBox { TabIndex = 1, ForeColor = Danger }, 32, 238, 550, 40);
+            replace = Place(new RadioButton { Name = "Replace", TabIndex = 0, ForeColor = Yellow }, 32, 189, 556, 60);
+            keep = Place(new RadioButton { Name = "Keep", TabIndex = 1 }, 32, 253, 556, 68);
+            replace.CheckedChanged += delegate { UpdateRuntimeAction(); };
+            keep.CheckedChanged += delegate { UpdateRuntimeAction(); };
             bar = Place(new ProgressBar { Style = ProgressBarStyle.Marquee }, 32, 227, 556, 10);
             details = Place(new TextBox { TabIndex = 0, Multiline = true, ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, BackColor = Ink,
@@ -118,7 +144,7 @@ namespace OSPlus.Setup
                 else BeginOperation();
             });
             secondary = Command("Cancel", 300, 347, 118, 40, 4, delegate {
-                if (page == Page.Remove || page == Page.Recovery) ShowPage(Page.Choose);
+                if (page == Page.Remove || page == Page.Recovery || page == Page.Runtime) ShowPage(Page.Choose);
                 else Close();
             });
             language = Command("Language", 500, 23, 90, 34, 5, delegate {
@@ -235,12 +261,24 @@ namespace OSPlus.Setup
                 "Feche o jogo antes de continuar. O Windows pode pedir permissão para alterar arquivos.");
         }
 
-        void ShowPage(Page next, string message = "", string token = null)
+        void UpdateRuntimeAction()
+        {
+            if (page != Page.Runtime) return;
+            primary.Enabled = replace.Checked || keep.Checked;
+            primary.BackColor = replace.Checked ? Danger : keep.Checked ? Aqua : Pale;
+            primary.Text = replace.Checked ? T("Replace UE4SS", "Substituir UE4SS") :
+                keep.Checked ? T("Install OSPlus only", "Instalar só o OSPlus") : T("Continue", "Continuar");
+        }
+
+        void ShowPage(Page next, string message = "", string token = null, RuntimeChoiceRequiredException request = null)
         {
             SuspendLayout();
             page = next;
             bool recovery = page == Page.Recovery;
             recoveryToken = recovery ? token : null;
+            bool choosingRuntime = page == Page.Runtime;
+            runtimeRequest = request;
+            if (page != Page.Running && !recovery) runtimeApproval = null;
             bool choose = page == Page.Choose, removing = page == Page.Remove;
             bool running = page == Page.Running, done = page == Page.Finished;
             Text = T("OSPlus Setup", "Instalador do OSPlus");
@@ -251,6 +289,8 @@ namespace OSPlus.Setup
             folderLabel.Visible = status.Visible = folder.Visible = browse.Visible = choose;
             browse.Text = T("Browse…", "Procurar…");
             runtime.Visible = data.Visible = removing;
+            replace.Visible = choosingRuntime;
+            keep.Visible = choosingRuntime && request.Kind != "Older";
             bar.Visible = running;
             details.Visible = (done || page == Page.Failed || recovery) && message.Length != 0;
             details.AccessibleName = recovery ? T("Files to back up", "Arquivos para backup") : T("Details", "Detalhes");
@@ -266,14 +306,15 @@ namespace OSPlus.Setup
             remove.Text = T("Uninstall…", "Desinstalar…");
             tip.Visible = choose || removing || running;
             secondary.Visible = !running && !done;
-            secondary.Text = removing || recovery ? T("Back", "Voltar") : T("Cancel", "Cancelar");
+            bool reviewing = removing || recovery || choosingRuntime;
+            secondary.Text = reviewing ? T("Back", "Voltar") : T("Cancel", "Cancelar");
             primary.Visible = !running;
             primary.UseMnemonic = !recovery;
             primary.Enabled = true;
             primary.BackColor = removing ? Danger : Aqua;
             primary.ForeColor = Ink;
             primary.FlatAppearance.BorderSize = 0;
-            AcceptButton = running || removing || recovery ? null : primary;
+            AcceptButton = running || reviewing ? null : primary;
             CancelButton = running ? null : done ? primary : secondary;
             // WinForms assigns DialogResult.Cancel to a CancelButton. Back and
             // Esc on the removal page must return to setup even in ShowDialog.
@@ -282,6 +323,26 @@ namespace OSPlus.Setup
             {
                 runtime.Checked = data.Checked = false;
                 InspectFolder();
+            }
+            else if (choosingRuntime)
+            {
+                bool newer = request.Kind == "Newer";
+                title.Text = newer ? T("Newer UE4SS found", "Versão mais recente do UE4SS") :
+                    request.Kind == "Older" ? T("Older UE4SS found", "Versão antiga do UE4SS") :
+                    T("Unknown UE4SS build", "Versão desconhecida do UE4SS");
+                summary.Text = (request.Kind == "Unknown" ?
+                    T("Setup couldn't identify the installed build. ", "Não foi possível identificar a versão instalada. ") :
+                    T("Installed version ", "Versão instalada ") + request.Installed + ". ") +
+                    T("OSPlus includes ", "O OSPlus inclui ") + request.Bundled + ".";
+                replace.Text = T("Back up and replace UE4SS.dll\r\nOther mods may crash or stop working.",
+                    "Fazer backup e substituir o UE4SS.dll\r\nOutros mods podem travar ou parar de funcionar.");
+                keep.Text = T("Install OSPlus only and keep UE4SS\r\n", "Instalar só o OSPlus e manter o UE4SS\r\n") +
+                    (newer ? T("This newer version may make OSPlus unstable or crash the game.",
+                        "A versão mais recente pode deixar o OSPlus instável ou travar o jogo.") :
+                        T("This unknown build may make OSPlus unstable or crash the game.",
+                        "A versão desconhecida pode deixar o OSPlus instável ou travar o jogo."));
+                replace.Checked = keep.Checked = false;
+                UpdateRuntimeAction();
             }
             else if (recovery)
             {
@@ -327,13 +388,19 @@ namespace OSPlus.Setup
                 primary.Text = T("Back", "Voltar");
             }
             ResumeLayout();
-            ActiveControl = removing || recovery ? secondary : choose && !primary.Enabled ? folder : running ? null : primary;
+            ActiveControl = reviewing ? secondary : choose && !primary.Enabled ? folder : running ? null : primary;
             Invalidate();
         }
 
         void BeginOperation()
         {
+            if (page == Page.Runtime)
+            {
+                if (!replace.Checked && !(keep.Visible && keep.Checked)) return;
+                runtimeApproval = (replace.Checked ? "Replace-" : "Keep-") + runtimeRequest.Token;
+            }
             string approvalToken = recoveryToken;
+            string approvedRuntime = runtimeApproval;
             uninstall = page == Page.Remove;
             bool removeRuntime = uninstall && runtime.Checked, removeData = uninstall && data.Checked;
             if (removeRuntime || removeData)
@@ -351,13 +418,20 @@ namespace OSPlus.Setup
                 Thread.CurrentThread.CurrentUICulture = CultureInfo.GetCultureInfo(pt ? "pt-BR" : "en-US");
                 string result;
                 string token = null;
+                RuntimeChoiceRequiredException request = null;
                 Page next;
                 try
                 {
                     result = run(selectedFolder, uninstall, removeRuntime, removeData, delegate(string step) {
                         BeginInvoke((Action)delegate { summary.Text = step; });
-                    }, approvalToken);
+                    }, approvalToken, approvedRuntime);
                     next = Page.Finished;
+                }
+                catch (RuntimeChoiceRequiredException e)
+                {
+                    request = e;
+                    result = e.Message;
+                    next = uninstall ? Page.Failed : Page.Runtime;
                 }
                 catch (RecoveryRequiredException e)
                 {
@@ -372,7 +446,7 @@ namespace OSPlus.Setup
                     return;
                 }
                 catch (Exception e) { result = e.Message; next = Page.Failed; }
-                BeginInvoke((Action)delegate { ShowPage(next, result ?? "", token); });
+                BeginInvoke((Action)delegate { ShowPage(next, result ?? "", token, request); });
             });
         }
 

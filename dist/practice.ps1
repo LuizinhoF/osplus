@@ -10,7 +10,8 @@ param(
     [switch]$Wizard,
     [switch]$RemoveRuntime,
     [switch]$RemovePlayerData,
-    [ValidatePattern('^[a-f0-9]{64}$')][string]$RecoveryToken
+    [ValidatePattern('^[a-f0-9]{64}$')][string]$RecoveryToken,
+    [ValidatePattern('^(Replace|Keep)-[a-f0-9]{64}$')][string]$RuntimeApproval
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
@@ -21,12 +22,13 @@ if ($Wizard) {
 if (($RemoveRuntime -or $RemovePlayerData) -and (!$Wizard -or $Mode -ne 'Uninstall')) {
     throw 'Optional cleanup requires the removal page in Setup.'
 }
-if ($RecoveryToken -and (!$Wizard -or $Mode -ne 'Install')) { throw 'Unexpected OSPlus recovery request.' }
+if (($RecoveryToken -or $RuntimeApproval) -and (!$Wizard -or $Mode -ne 'Install')) { throw 'Unexpected OSPlus approval.' }
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $party = 'OSPlusPartyPractice'
 $gameHash = '2100f77fd72283b4ae436e7824998df334d571e895314c24a0e0ccb8661b3e1c'
 $steamHash = '4df999c0c8cb12589f0864d52be5d4c775577aeb27fee28b49b188f9ba083eea'
 $runtimeHash = 'df9e6e9a2280972b1c28ce590700feacc752b447204f8baadeb95f5776957055'
+$runtimeVersion = '3.0.1-946-g265115c0'
 # Same canonical, ordinal-sorted inventories as the Proton installer.
 $practiceInventory = '99508ac9a14abf6858ef546ef28b070034f21a0474e211a05efd4fcb316bb4cd'
 $baseInventory = '2afe3df6a34472c724c187f3784c1b49c91f4509d87e79d039c678af94cfebf1'
@@ -242,9 +244,67 @@ function Add-Change([string]$Target,$Source,[string]$Expected,[string]$Before,[s
     $plan.Add([pscustomobject]@{Target=$Target; Source=$Source; Old=$old; New=$after; Backup=$null})
 }
 
-function Confirm-OSPlusRecovery {
-    # One review after validating the entire plan. Only include overlapping
-    # legacy base targets, conflicting manifest PAKs and the original mod list.
+function Get-UE4SSBuild([string]$Path, [string]$Hash) {
+    # Official 3.0.1 archives can have no version resource or the same
+    # 3.0.1.0 for different builds. Never order Git hashes or load the DLL.
+    switch ($Hash) {
+        '8ac18fbffc1ef96b0662d4a2d537b3f224c26d65caaba7989a9404c566102b26' { return 'Older 3.0.1' }
+        'd946975cc6d2d9a1bd07d801c5e2b77350d4dbc6431c08a1f302bb175bd1d860' { return 'Newer 3.0.1-1212-gd4aebbf0' }
+    }
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    $version = [version]::new($info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart)
+    $base,$build = $runtimeVersion.Split('-')[0,1]
+    if (!$version.Major) { return 'Unknown -' }
+    if ($version -eq [version]$base) {
+        # A missing fourth component or a different DLL reporting the same
+        # build does not establish which revision came first.
+        if (!$info.FilePrivatePart -or $info.FilePrivatePart -eq [int]$build) { return 'Unknown -' }
+        if ($info.FilePrivatePart -gt [int]$build) { return "Newer $version.$($info.FilePrivatePart)" }
+        return "Older $version.$($info.FilePrivatePart)"
+    }
+    if ($version -gt [version]$base) { return "Newer $version" }
+    return "Older $version"
+}
+
+function Request-UE4SSChoice {
+    $build = Get-UE4SSBuild $runtime $installedRuntime
+    $canKeep = !$build.StartsWith('Older ')
+    # Bind both follow-up requests (including a separate OSPlus recovery)
+    # to this path, DLL, mod list and proposed replacement.
+    $token = Get-Digest $utf8.GetBytes("$runtime`n$installedRuntime`n$($previous[$txt])`n$runtimeHash")
+    if ($RuntimeApproval) {
+        if ($RuntimeApproval -ceq "Replace-$token") { return 'Replace' }
+        if ($canKeep -and $RuntimeApproval -ceq "Keep-$token") { return 'Keep' }
+        throw 'Previous files changed during review. Go back and try again.'
+    }
+    if ($RecoveryToken) { throw 'Previous files changed during review. Go back and try again.' }
+    if ($Wizard -and $Mode -eq 'Install') {
+        [Console]::WriteLine("OSPLUS:RUNTIME $token $build $runtimeVersion")
+        exit 13
+    }
+    if (!$Interactive -or $Mode -ne 'Install') {
+        throw "The game has a different UE4SS.dll. Open OSPlus Setup to choose how to proceed. No files changed. File: $runtime"
+    }
+    Write-Host "Installed UE4SS ($build) at $runtime"
+    Write-Host "[R] Back up and replace UE4SS.dll with $runtimeVersion. Other mods could crash or stop working."
+    if ($canKeep) {
+        Write-Host '[K] Install OSPlus only. Keeping a newer or unidentified UE4SS build could make OSPlus unstable or crash the game.'
+    }
+    $answer = Read-Host 'Choose an option or press Enter to cancel'
+    if ($answer -eq 'R') { return 'Replace' }
+    if ($canKeep -and $answer -eq 'K') { return 'Keep' }
+    throw 'Cancelled. No files changed.'
+}
+
+function Resolve-RuntimeTarget([string]$Name) {
+    # The proxy goes next to the game EXE in both layouts.
+    if ($Name -ceq 'dwmapi.dll') { return Resolve-SafeChild $bin $Name }
+    return Resolve-SafeChild $runtimeRoot $Name
+}
+
+function Confirm-OSPlusRecovery([bool]$RuntimeOnly) {
+    # A DLL replacement already has explicit consent. Any OSPlus conflicts
+    # still require review before writing a single verified backup set.
     $originals = @{}
     foreach ($path in $reviewFiles.Keys) {
         $rel = $path.Substring($game.Length + 1).Replace('\','/')
@@ -253,9 +313,11 @@ function Confirm-OSPlusRecovery {
     $names = [string[]]@($originals.Keys)
     [array]::Sort($names,[StringComparer]::Ordinal)
     $inventory = Get-Inventory $names $originals
-    $token = Get-Digest $utf8.GetBytes("$game`n$inventory")
+    $token = Get-Digest $utf8.GetBytes("$game`n$inventory`n$RuntimeApproval")
     $root = Resolve-SafeChild $game 'OSPlus-backups'
-    if (!$RecoveryToken) {
+    if ($RuntimeOnly) {
+        if ($RecoveryToken) { throw 'Previous files changed during review. Go back and try again.' }
+    } elseif (!$RecoveryToken) {
         if ($Wizard -and $Mode -eq 'Install') {
             [Console]::WriteLine("OSPLUS:REVIEW $token")
             foreach ($rel in $names) { [Console]::WriteLine("OSPLUS:FILE $rel") }
@@ -356,7 +418,21 @@ function Invoke-OSPlusRelease {
         ([IO.File]::GetAttributes($game) -band [IO.FileAttributes]::ReparsePoint)) { throw "Invalid game folder: $game" }
     Write-Host "Omega Strikers: $game"
     $bin = Resolve-SafeChild $game 'OmegaStrikers/Binaries/Win64'
-    $mods = Resolve-SafeChild $bin 'Mods'
+    # Official UE4SS archives also put UE4SS.dll and Mods under Win64/ue4ss.
+    # Follow an existing installation, even after a partial removal. Never
+    # create a second copy alongside an existing runtime or OSPlus payload.
+    $nested = Resolve-SafeChild $bin 'ue4ss'
+    $roots = @($bin,$nested | Where-Object {
+        [IO.File]::Exists((Resolve-SafeChild $_ 'UE4SS.dll')) -or
+        [IO.File]::Exists((Resolve-SafeChild $_ 'Mods/OSPlus/.osplus-public.json')) -or
+        [IO.File]::Exists((Resolve-SafeChild $_ "Mods/$party/.osplus-public.json")) -or
+        [IO.File]::Exists((Resolve-SafeChild $_ 'Mods/OSPlus/version.json')) -or
+        [IO.File]::Exists((Resolve-SafeChild $_ 'Mods/OSPlus/Scripts/main.lua')) -or
+        [IO.File]::Exists((Resolve-SafeChild $_ "Mods/$party/Scripts/main.lua"))
+    })
+    if ($roots.Count -gt 1) { throw 'Conflicting UE4SS or OSPlus installations in Win64 and Win64\ue4ss. No files changed.' }
+    $runtimeRoot = if ($roots.Count) { $roots[0] } else { $bin }
+    $mods = Resolve-SafeChild $runtimeRoot 'Mods'
     $paks = Resolve-SafeChild $game 'OmegaStrikers/Content/Paks/LogicMods'
     $base = Resolve-SafeChild $mods 'OSPlus'
     $mod = Resolve-SafeChild $mods $party
@@ -368,7 +444,6 @@ function Invoke-OSPlusRelease {
     foreach ($path in $receipt,$baseReceipt,$marker,$txt) { $previous[$path] = Get-Digest $path }
     $managed = [bool]$previous[$receipt]
     if ($managed -ne [bool]$previous[$baseReceipt]) { throw 'Incomplete OSPlus installation receipts.' }
-    if ([IO.File]::Exists((Resolve-SafeChild $bin 'ue4ss/UE4SS.dll'))) { throw 'This package requires the flat Win64 UE4SS installation.' }
     $restore = Resolve-SafeChild $mod '.restore'
     $privateReceipt = Resolve-SafeChild $mod '.restore/install-receipt.json'
     if ((Test-Path -LiteralPath (Resolve-SafeChild $mod '.restore-linux.json')) -or
@@ -396,7 +471,8 @@ function Invoke-OSPlusRelease {
     }
 
     $plan = [Collections.Generic.List[object]]::new()
-    $runtime = Resolve-SafeChild $bin 'UE4SS.dll'
+    $runtime = Resolve-SafeChild $runtimeRoot 'UE4SS.dll'
+    $runtimeChoice = $null
     $listing = $txt
     $addingLoader = $false
     if (!$removing) {
@@ -422,20 +498,37 @@ function Invoke-OSPlusRelease {
         $runtimeDir = Resolve-SafeChild $PSScriptRoot 'ue4ss-files'
         $files = @(Get-RelativeFiles $runtimeDir)
         if ((Get-Inventory $files) -cne $runtimeInventory) { throw 'Missing or unexpected UE4SS package files.' }
+        # Verify the installer first, before suggesting a change to a shared DLL.
+        $bundledRuntime = Resolve-SafeChild $runtimeDir 'UE4SS.dll'
+        if ((Get-Digest $bundledRuntime) -cne $runtimeHash) {
+            throw 'The UE4SS.dll in Setup failed verification. Download OSPlus-Setup.exe again from the OSPlus release page.'
+        }
         $installedRuntime = Get-Digest $runtime
-        if (($installedRuntime -and $installedRuntime -cne $runtimeHash) -or
-            (Get-Digest (Resolve-SafeChild $runtimeDir 'UE4SS.dll')) -cne $runtimeHash) {
-            throw 'Expected UE4SS 3.0.1-946-g265115c0.'
+        if ($installedRuntime -and $installedRuntime -cne $runtimeHash) {
+            $runtimeChoice = Request-UE4SSChoice
+        } elseif ($RuntimeApproval) {
+            throw 'Previous files changed during review. Go back and try again.'
         }
         # With a custom mod list, fill only OSPlus dependencies. A fresh
         # runtime or a missing list needs the files for the bundled defaults.
         $loader = 'Mods/BPModLoaderMod/Scripts/main.lua'
-        $support = @('dwmapi.dll', $loader, 'Mods/shared/UEHelpers/UEHelpers.lua')
-        if (!$previous[$txt]) { $listing = Resolve-SafeChild $runtimeDir 'Mods/mods.txt' }
-        elseif ($installedRuntime) { $files = $support }
+        $helpers = 'Mods/shared/UEHelpers/UEHelpers.lua'
+        $support = @('dwmapi.dll', $loader, $helpers)
+        if ($runtimeChoice -eq 'Keep') {
+            if (!$previous[$txt] -or !(Get-Digest (Resolve-RuntimeTarget $loader)) -or !(Get-Digest (Resolve-RuntimeTarget $helpers))) {
+                throw 'Installing OSPlus alone requires mods.txt, BPModLoaderMod and UEHelpers. Repair UE4SS or go back and choose replacement.'
+            }
+            # A no-op step rechecks the reviewed DLL at apply time.
+            Add-Change $runtime $runtime -Expected $installedRuntime -Before $installedRuntime
+            $files = @()
+        } else {
+            Add-Change $runtime $bundledRuntime -Expected $runtimeHash -Before $installedRuntime
+            if (!$previous[$txt]) { $listing = Resolve-SafeChild $runtimeDir 'Mods/mods.txt' }
+            elseif ($installedRuntime) { $files = $support }
+        }
         foreach ($name in $files) {
-            if ($name -ceq 'Mods/mods.txt') { continue }
-            $target = Resolve-SafeChild $bin $name
+            if ($name -cin 'Mods/mods.txt','UE4SS.dll') { continue }
+            $target = Resolve-RuntimeTarget $name
             $source = Resolve-SafeChild $runtimeDir $name
             $retained = Get-Digest $target
             if (!$retained) {
@@ -473,9 +566,8 @@ function Invoke-OSPlusRelease {
             $legacyVersion = $oldInfo.version
         }
         if ($legacyVersion -cne '0.4.1' -or (Get-Inventory $legacyNames $existing) -cne $legacyInventory) {
-            # Only base files can have previous contents at this stage.
             foreach ($step in $plan) {
-                if ($step.Old) { $reviewFiles.Add($step.Target,$step.Old) }
+                if ($step.Old -and $step.Target -ne $runtime) { $reviewFiles.Add($step.Target,$step.Old) }
             }
             if ($previous[$marker]) { $reviewFiles.Add($marker,$previous[$marker]) }
         }
@@ -504,11 +596,13 @@ function Invoke-OSPlusRelease {
     $source = if (!$removing) { Resolve-SafeChild $PSScriptRoot 'version.json' }
     $oldMarker = if ($managed) { $basePrior['version.json'] } else { $previous[$marker] }
     Add-Change $marker $source $baseFiles['version.json'] $oldMarker
+    $runtimeOnly = $runtimeChoice -eq 'Replace' -and !$reviewFiles.Count
+    if ($runtimeChoice -eq 'Replace') { $reviewFiles.Add($runtime,$installedRuntime) }
     if ($reviewFiles.Count) {
         if ($previous[$txt] -and $previous[$txt] -cne (Get-Digest $nextList)) {
             $reviewFiles.Add($txt,$previous[$txt])
         }
-        Confirm-OSPlusRecovery
+        Confirm-OSPlusRecovery $runtimeOnly
     }
     elseif ($RecoveryToken) { throw 'Previous files changed during review. Go back and try again.' }
     if ($Mode -eq 'Preflight') { Write-Host '[OK] Preflight complete. No files changed.'; return }
@@ -529,6 +623,9 @@ function Invoke-OSPlusRelease {
             catch { Write-SetupWarning "OSPlus was removed. Optional cleanup incomplete: $($_.Exception.Message)" }
         }
     } else {
+        if ($runtimeChoice -eq 'Keep') {
+            Write-SetupWarning 'Kept your UE4SS version. OSPlus may be unstable or crash the game with this build.'
+        }
         Write-Host "[OK] Installed OSPlus $($release.Version) with Free Practice."
         Write-Host 'Launch Omega Strikers normally. Choose Free Practice from the home screen.'
         Write-Host "Config: $cfg"
@@ -539,7 +636,11 @@ function Invoke-OSPlusRelease {
 function Remove-OptionalData {
     # Keep shared files unless the player explicitly opts in. Only remove
     # unchanged copies of this archive's UE4SS files, never other mods.
-    if ($RemoveRuntime -or ($Interactive -and (Read-Host 'Remove UE4SS too? Keep it for other mods. [y/N]') -eq 'y')) {
+    $cleanupRuntime = $RemoveRuntime -or ($Interactive -and (Read-Host 'Remove UE4SS too? Keep it for other mods. [y/N]') -eq 'y')
+    if ($cleanupRuntime -and (Get-Digest $runtime) -cne $runtimeHash) {
+        # A different distribution may share individual support files with ours.
+        Write-SetupWarning 'Kept the existing UE4SS installation because its DLL differs from the OSPlus package.'
+    } elseif ($cleanupRuntime) {
         Assert-GameClosed
         $runtimeDir = Resolve-SafeChild $PSScriptRoot 'ue4ss-files'
         $files = @(Get-RelativeFiles $runtimeDir)
@@ -547,7 +648,7 @@ function Remove-OptionalData {
         $plan = [Collections.Generic.List[object]]::new()
         foreach ($name in $files) {
             if ($name -ceq 'Mods/mods.txt') { continue }
-            $target = Resolve-SafeChild $bin $name
+            $target = Resolve-RuntimeTarget $name
             $original = Get-Digest (Resolve-SafeChild $runtimeDir $name)
             if ((Get-Digest $target) -ceq $original) { Add-Change $target $null -Before $original }
         }

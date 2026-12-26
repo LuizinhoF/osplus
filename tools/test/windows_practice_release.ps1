@@ -90,8 +90,15 @@ function Assert-GameClosed')
     Invoke-Fixture Preflight -warning $true
     Write-FixtureFile $exe 'synthetic shipping binary'
     Write-FixtureFile "$bin/UE4SS.dll" 'wrong'
-    Invoke-Fixture Install 'Expected UE4SS'
+    Invoke-Fixture Install 'The game has a different UE4SS\.dll'
+    Invoke-Fixture Preflight 'The game has a different UE4SS\.dll'
+    Write-FixtureFile "$bin/ue4ss/UE4SS.dll" 'other layout'
+    Invoke-Fixture Install 'Conflicting UE4SS'
+    [IO.File]::Delete("$bin/ue4ss/UE4SS.dll")
     [IO.File]::Delete("$bin/UE4SS.dll")
+    Write-FixtureFile "$pkg/ue4ss-files/UE4SS.dll" 'damaged'
+    Invoke-Fixture Install 'UE4SS\.dll in Setup failed verification'
+    Copy-Item -LiteralPath "$Package/ue4ss-files/UE4SS.dll" -Destination "$pkg/ue4ss-files/UE4SS.dll" -Force
     $sums="$pkg/practice/SHA256SUMS"
     $hashes=[IO.File]::ReadAllBytes($sums)
     Write-FixtureFile $sums ([IO.File]::ReadAllText($sums).Replace('mod/scripts/chat.lua','../../outside.txt'))

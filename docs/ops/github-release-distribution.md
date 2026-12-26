@@ -70,7 +70,12 @@ Run `python3 -B tools/test/public_practice_linux_test.py` on Linux or WSL. It te
 | Fresh runtime or missing mod list | Supply all missing bundled dependencies. |
 | Partial legacy base without a marker or with a valid marker through 0.4.1, leftover Practice PAKs, or both | Review all overlaps together. Include unowned files at any of the seven verified Practice PAK paths even when identical. Combine missing loader files, a markerless base and `OSPlusPracticeUI.pak` to exercise the RC6 repair. |
 | Managed Practice PAK changed or missing | Review and back up changed files. Recreate missing files. Uninstall still requires matching receipts and contents. |
-| Different readable, nonempty game EXE | Warn and continue. Missing EXE, incompatible Steam library or unsupported UE4SS block installation. |
+| Different readable, nonempty game EXE | Warn and continue. Missing EXE, incompatible Steam library or damaged bundled UE4SS block installation. |
+| Windows with a different installed UE4SS | Require a choice. Replace only after warning about other mods and saving a verified DLL backup. Allow OSPlus alone on newer or unknown builds with an instability warning. Linux still requires the tested DLL. |
+
+Windows Setup checks the [tested DLL](../engine/ue4ss-version-and-gotchas.md) by SHA-256 first. The installer recognizes the official stable 3.0.1 and experimental 3.0.1-1212 DLLs by hash. Other builds use numeric Windows file versions. An unidentified build or an ambiguous 3.0.1 version gets the unknown-build warning. Keep these fixtures when changing the pin.
+
+Exercise both the flat layout and the [upstream subfolder layout](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0). Reject mixed installations. For mod-only installs, check existing BPModLoaderMod and UEHelpers, change only OSPlus registrations in the mod list and preserve all shared runtime files. Test Back, a changed DLL or mod list during review, a simultaneous OSPlus recovery, rollback after replacement and uninstall with a different DLL.
 
 Recovery requires approval in Setup or an interactive terminal. Test refusal and stale approval for zero changes. Verify backups under `<game>/OSPlus-backups/<unique>/` before replacement, including affected markers and mod list. Check rollback, backup retention after uninstall, and preservation of `sidecar/config.json`, saves and unrelated mods.
 

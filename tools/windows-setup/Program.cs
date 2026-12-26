@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -39,7 +40,8 @@ namespace OSPlus.Setup
 
         internal static string InstalledVersion(string game)
         {
-            return VersionAt(Path.Combine(game, @"OmegaStrikers\Binaries\Win64\Mods\OSPlus"));
+            string bin = Path.Combine(game, @"OmegaStrikers\Binaries\Win64");
+            return VersionAt(Path.Combine(bin, @"Mods\OSPlus")) ?? VersionAt(Path.Combine(bin, @"ue4ss\Mods\OSPlus"));
         }
 
         internal static void CheckPackage()
@@ -86,6 +88,16 @@ namespace OSPlus.Setup
             if (message.StartsWith("Missing or unexpected UE4SS package files"))
                 return T("Setup is missing files. Download OSPlus-Setup.exe again from the OSPlus release page.",
                          "Faltam arquivos no instalador. Baixe OSPlus-Setup.exe novamente na página de versões do OSPlus.");
+            if (message.StartsWith("The UE4SS.dll in Setup failed verification"))
+                return T(message, "Falha ao verificar o UE4SS.dll do instalador. Baixe OSPlus-Setup.exe novamente na página de versões do OSPlus.");
+            if (message.StartsWith("Kept your UE4SS version"))
+                return T(message, "Sua versão do UE4SS foi mantida. O OSPlus pode ficar instável ou causar o fechamento do jogo.");
+            if (message.StartsWith("Kept the existing UE4SS installation"))
+                return T(message, "O UE4SS foi mantido porque a DLL instalada é diferente da que acompanha o OSPlus.");
+            if (message.StartsWith("Installing OSPlus alone requires"))
+                return T(message, "Para instalar só o OSPlus, é preciso ter mods.txt, BPModLoaderMod e UEHelpers. Repare o UE4SS ou volte e escolha substituir o UE4SS.");
+            if (message.StartsWith("Conflicting UE4SS"))
+                return T(message, @"Há instalações do UE4SS ou do OSPlus em Win64 e em Win64\ue4ss. Nenhum arquivo foi alterado.");
             if (message.StartsWith("Missing, modified or unmanaged file"))
                 return T("A file is missing or has changed. Keep a backup and restore the original before retrying.",
                          "Um arquivo foi alterado ou está faltando. Guarde uma cópia e restaure o original antes de tentar novamente.")
@@ -93,12 +105,13 @@ namespace OSPlus.Setup
             return message;
         }
 
-        static string[] Execute(string mode, string game, bool runtime, bool data, Action<string> progress, string approvalToken)
+        static string[] Execute(string mode, string game, bool runtime, bool data, Action<string> progress,
+            string approvalToken, string runtimeApproval)
         {
             CheckPackage();
-            if (approvalToken != null && (mode != "Install" ||
-                !System.Text.RegularExpressions.Regex.IsMatch(approvalToken, @"\A[a-f0-9]{64}\z")))
-                throw new InvalidOperationException("Invalid recovery request.");
+            if ((approvalToken != null && (mode != "Install" || !Regex.IsMatch(approvalToken, @"\A[a-f0-9]{64}\z"))) ||
+                (runtimeApproval != null && (mode != "Install" || !Regex.IsMatch(runtimeApproval, @"\A(?:Keep|Replace)-[a-f0-9]{64}\z"))))
+                throw new InvalidOperationException("Invalid setup approval.");
             var command = new ProcessStartInfo {
                 FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
                 WorkingDirectory = Root,
@@ -107,11 +120,13 @@ namespace OSPlus.Setup
                 Arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(Script) +
                     " -Wizard -Mode " + mode + (game == null ? "" : " -GamePath " + Quote(game)) +
                     (runtime ? " -RemoveRuntime" : "") + (data ? " -RemovePlayerData" : "") +
-                    (approvalToken == null ? "" : " -RecoveryToken " + approvalToken)
+                    (approvalToken == null ? "" : " -RecoveryToken " + approvalToken) +
+                    (runtimeApproval == null ? "" : " -RuntimeApproval " + runtimeApproval)
             };
             var lines = new List<string>();
             var previous = new List<string>();
             string review = null;
+            Match runtimeRequest = null;
             using (var process = Process.Start(command))
             {
                 var errors = process.StandardError.ReadToEndAsync();
@@ -123,6 +138,8 @@ namespace OSPlus.Setup
                             T("Installing and verifying files…","Instalando e verificando os arquivos…"));
                     else if (line.StartsWith("OSPLUS:WARN ")) lines.Add(line.Substring(12));
                     else if (line.StartsWith("OSPLUS:REVIEW ")) review = line.Substring("OSPLUS:REVIEW ".Length);
+                    else if (line.StartsWith("OSPLUS:RUNTIME "))
+                        runtimeRequest = Regex.Match(line, @"\AOSPLUS:RUNTIME ([a-f0-9]{64}) (Newer|Older|Unknown) ([0-9a-fg.-]+) ([0-9a-fg.-]+)\z");
                     else if (line.StartsWith("OSPLUS:FILE ")) previous.Add(line.Substring("OSPLUS:FILE ".Length));
                     else if (line == "OSPLUS:BACKINGUP")
                         progress(T("Backing up previous files…", "Salvando uma cópia dos arquivos anteriores…"));
@@ -134,6 +151,12 @@ namespace OSPlus.Setup
                 string problem = errors.Result.Trim();
                 if (process.ExitCode != 0)
                 {
+                    if (process.ExitCode == 13 && mode == "Install" && runtimeApproval == null && approvalToken == null &&
+                        runtimeRequest != null && runtimeRequest.Success)
+                    {
+                        var fields = runtimeRequest.Groups;
+                        throw new RuntimeChoiceRequiredException(fields[1].Value, fields[2].Value, fields[3].Value, fields[4].Value);
+                    }
                     if (process.ExitCode == 12 && mode == "Install" && approvalToken == null &&
                         !String.IsNullOrEmpty(review) && previous.Count > 0)
                         throw new RecoveryRequiredException(review, String.Join("\r\n", previous));
@@ -150,11 +173,12 @@ namespace OSPlus.Setup
             return mode == "Discover" ? lines.ToArray() : lines.ConvertAll(Friendly).ToArray();
         }
 
-        internal static string Run(string game, bool remove, bool runtime, bool data, Action<string> progress, string approvalToken)
+        internal static string Run(string game, bool remove, bool runtime, bool data, Action<string> progress,
+            string approvalToken, string runtimeApproval)
         {
             try
             {
-                return String.Join("\r\n", Execute(remove ? "Uninstall" : "Install", game, runtime, data, progress, approvalToken));
+                return String.Join("\r\n", Execute(remove ? "Uninstall" : "Install", game, runtime, data, progress, approvalToken, runtimeApproval));
             }
             catch (UnauthorizedAccessException)
             {
@@ -220,7 +244,7 @@ namespace OSPlus.Setup
                 }
                 else
                 {
-                    try { paths = Execute("Discover", null, false, false, null, null); }
+                    try { paths = Execute("Discover", null, false, false, null, null, null); }
                     catch (Exception) { paths = new string[0]; } // Manual folder selection remains available.
                 }
                 using (var wizard = new SetupForm(Package.Version, paths, InstalledVersion, Run))

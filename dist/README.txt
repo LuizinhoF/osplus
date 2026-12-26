@@ -39,6 +39,17 @@ INSTALL - WINDOWS
      the OmegaStrikers folder in your Steam library.
   3. Choose Install or Update. Keep Setup for later removal.
 
+If your game already uses a different UE4SS.dll, Setup waits for you to
+choose. Go Back to leave everything unchanged.
+
+  - Replace UE4SS saves the original DLL under OSPlus-backups in the game
+    folder and installs the tested version. Other mods may crash or stop
+    working. Keep the backup in case you need to restore the original.
+  - Install OSPlus only keeps a newer or unidentified UE4SS build. OSPlus
+    may be unstable or crash the game. This option registers OSPlus in
+    Mods\mods.txt and needs your existing BPModLoaderMod and UEHelpers.
+    It is unavailable for a known older build.
+
 If Setup finds older OSPlus files or conflicting Free Practice packages,
 it may ask you to review them together.
 Choose "Back up & install" to keep a copy in the game's OSPlus-backups
@@ -118,6 +129,15 @@ fine for localhost / LAN testing only.
 
 TROUBLESHOOTING
 ---------------
+
+Other mods stopped working after replacing UE4SS?
+  - Close the game. Uninstall OSPlus with both cleanup boxes unchecked.
+    Find the backup folder shown by Setup. Copy the original UE4SS.dll
+    back to the same relative path in your game folder. Leave mods.txt
+    and settings alone so you keep later changes.
+
+Setup reports a damaged installer?
+  - Download OSPlus-Setup.exe again from the OSPlus release page.
 
 Chat not appearing?
   - Close the game and use Reinstall in Setup or run bash install.sh.

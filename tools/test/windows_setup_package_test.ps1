@@ -23,7 +23,10 @@ try {
         [IO.Path]::GetFileName($temp) -cnotmatch '^osp-[a-f0-9]{32}$') { throw 'Unexpected setup folder' }
     $type.GetField('Root',$flags).SetValue($null,$temp)
     $type.GetMethod('CheckPackage',$flags).Invoke($null,@())
-    $found = $type.GetMethod('Execute',$flags).Invoke($null,@('Discover',$null,$false,$false,$null,$null))
+    $discover = $type.GetMethod('Execute',$flags)
+    $argsForDiscovery = [object[]]::new($discover.GetParameters().Length)
+    $argsForDiscovery[0] = 'Discover'
+    $found = $discover.Invoke($null,$argsForDiscovery)
     foreach ($item in $found) {
         if (![IO.File]::Exists((Join-Path $item 'OmegaStrikers.exe'))) { throw 'Invalid game detection' }
         $null = $type.GetMethod('InstalledVersion',$flags).Invoke($null,@($item))
