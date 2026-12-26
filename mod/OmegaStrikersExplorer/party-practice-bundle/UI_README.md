@@ -152,8 +152,9 @@ play the edited version and make it the new starting point. Normal play never
 requires confirmation. After changing participants, teams, strikers, awakenings
 or the map, use **Start** to establish a compatible starting point.
 
-**Retry · Play** repeats immediately. Switch to **Retry · Pause** in Setup or
-Bots to hold the field until you press **Start**. The same choice applies to
+**Retry · Play** briefly pauses the field while the host resets it. The Core
+and bots resume automatically once the readiness checks pass. Switch to
+**Retry · Pause** in Setup or Bots to wait for **Start**. The same choice applies to
 buttons and shortcuts. Saving a lineup in **Saved setups** also updates
 Retry for this session. If the field cannot be captured, the file still saves
 and you can use **Start** once the field is clear. Export never changes Retry.
@@ -162,13 +163,13 @@ Retry clears bot cooldowns and refills their ability charges before they
 act. Normal cooldowns still apply during each attempt. A dimmed Retry
 needs a valid checkpoint. If health or bot skills are still recovering,
 wait a moment and retry. The last checkpoint stays available after a clean reset
-interruption. Wait for a moving goal barrier to settle before starting. If
-you start during the transition and see **Retry keeps goal barriers live**,
-that attempt leaves the barriers in their current state.
+interruption. On Atlas's Lab and other arenas with independent goal barriers,
+**Start** and **Retry** bring the barriers back and close both goals. You can
+start the next drill while a goal is still opening.
 
 On Gates of Obscura, Oni Village, all five Clarion variants, About Face
 and Map Flipped, Retry keeps the map hazards live. Supported scenes still
-require safe timing, including settled gates and no active casts. Changing
+require safe timing, including no active casts. Changing
 maps clears the checkpoint and retains bot positions if space permits. If a
 wall blocks a position, use **Move** to adjust the fallback spawn.
 Guests can inspect the setup. The host controls the bots and trial. Both players must install the same complete candidate.

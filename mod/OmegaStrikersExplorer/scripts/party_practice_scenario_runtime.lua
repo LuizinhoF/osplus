@@ -9,6 +9,9 @@ local pauseFactory=require("party_practice_scenario_pause")
 local H=require("UEHelpers")
 local M={}
 local placementRuntimeSerial=0
+-- Yield between native operations, never through one. A single operation can
+-- exceed the budget. The poll limit also covers a stopped world clock.
+local RETRY_PASS_SECONDS,RETRY_TIMEOUT_SECONDS,RETRY_MAX_POLLS=0.008,10,320
 local function unwrap(v)
     if type(v)=="userdata"then local ok,r=pcall(function()return v:get()end);if ok then return r end end
     return v
@@ -273,6 +276,12 @@ function M.new(d)
             skin=assert(path(pawn:GetSkinData())),team=integer(ps.AssignedTeam,1,2,"team"),bot=ps:IsABot(),
             trainings=trainings(ps),energy=energy,energyOverride=unwrap(ps.bUseTutorialGlobalEnergyOverride),
             energyOverrideValue=number(ps.TutorialGlobalEnergyOverride,-1000000,1000000,"energy override")}
+        -- Require only presentation components that were present at capture.
+        -- Some custom skins legitimately have no animation instance.
+        if d.retryFrame and not expected and valid(pawn.Mesh)then
+            row.hadMesh=valid(pawn.Mesh:GetSkeletalMeshAsset())
+            row.hadAnimation=row.hadMesh and valid(pawn.Mesh:GetAnimInstance())
+        end
         -- resolveSaved rechecks ownership and configuration after native writes.
         -- Transforms and progression change during those writes. Read them at
         -- capture, preflight and placement, not at every intermediate guard.
@@ -653,6 +662,205 @@ function M.new(d)
         end
         return s
     end
+    local function restoreCore(s,w,pc,gm,gs,progress)
+        -- Native positive-delay disable first stops collision/presentation
+        -- and schedules native destruction. Zero takes a different direct
+        -- destruction branch and skips that lifecycle; do not use it.
+        local creations=ownedCreations(s,w)
+        for _,r in ipairs(creations)do
+            context()
+            local actor=StaticFindObject(r.path)
+            assert(live(actor,w)and actor:HasAuthority()and key(actor)==r.id
+                and valid(actor:GetOwnerPlayerState())and key(actor:GetOwnerPlayerState())==r.owner
+                and valid(actor:GetInstigatorCharacter())and key(actor:GetInstigatorCharacter())==r.pawn,
+                "Practice creation changed before reset")
+            actor:DisableAndScheduleDestruction(0.1)
+            context()
+            assert(not live(actor,w)or unwrap(actor.bDisabledAndMarkedForDestruction)==true,
+                "A creation did not accept its native reset")
+        end
+        -- The post-pause inventory is already definitive if no disable
+        -- callback ran. Keep the second scan after any native dispatch.
+        if #creations>0 then
+            assert(#ownedCreations(s,w)==0,"A new creation appeared while resetting; wait for it to finish")
+        end
+        -- Native Core spawning grants progression, so restore exact saved
+        -- progression after this request, never before it.
+        -- A saved field can predate its first serve. For automatic play,
+        -- include the bot drill's new Core in the readiness checks. Only
+        -- this attempt's detached scene changes, never the checkpoint.
+        local serve=false
+        if progress and not s.core.present then
+            serve=progress.hasRules or s.launch~=nil
+            for _,row in ipairs(s.participants)do if row.bot then serve=true;break end end
+        end
+        if s.core.present or serve then
+            d.controls():respawnCore()
+            context();assert(live(gs.CurrentRock,w)and same(gs.CurrentRock,gm.CurrentRock),"Core reset did not finish")
+            setCoreMotion(gs.CurrentRock,{x=0,y=0,z=0})
+            if serve then
+                local origin=s.launch and moveServe(gs.CurrentRock,s.launch)
+                s.core=coreReceipt(gs,w)
+                if origin then s.core.velocity=flight(s.launch,origin)end
+            end
+        elseif valid(gs.CurrentRock)then
+            pc:PracticeModeDestroyRock_Server();context()
+            assert(not valid(gs.CurrentRock)and not valid(gm.CurrentRock),"Core removal did not finish")
+        end
+        d.controls():setOvertime(s.overtime)
+        context()
+    end
+    local function restoreParticipant(row,step)
+        -- Each resolveSaved begins with context(), including the
+        -- cancellation epoch, then resolves the exact live participant.
+        local ps,_,pawn=resolveSaved(row,true)
+        pawn:Respawn_Multicast(false)
+        ps,_,pawn=resolveSaved(row)
+        d.controls():restoreProgression(ps,row.progression)
+        ps,_,pawn=resolveSaved(row)
+        if row.bot then
+            if not resetBotCooldowns(row)then step.cooldownIssue=step.cooldownIssue or row.token end
+        else
+            ps:PracticeModeClearAllCoolDowns_Server()
+        end
+        ps,_,pawn=resolveSaved(row)
+        ps:AddEnergy(row.energy-number(ps.AttributeSet.Energy.CurrentValue,0,1000000,"current energy"))
+        ps,_,pawn=resolveSaved(row)
+        assert(math.abs(ps.AttributeSet.Energy.CurrentValue-row.energy)<0.05,"Energy restoration did not finish")
+        local healthy,why=restoreHealth(row,ps,pawn)
+        if not healthy then step.healthIssue=step.healthIssue or why end
+        pawn.CharacterMovement:StopMovementImmediately()
+        ps,_,pawn=resolveSaved(row)
+        assert(pawn:K2_TeleportTo(nativeVector(row.position),nativeRotation(row.rotation))==true,
+            "Saved player position is blocked; reset stopped")
+        ps,_,pawn=resolveSaved(row)
+        assert(near(vector(pawn:K2_GetActorLocation()),row.position,1),"Saved player position was adjusted by collision")
+        pawn:ForceNetUpdate();context();ps:ForceNetUpdate();context()
+    end
+    local function finishRestore(s,step,resetPending,w,gs)
+        syncOvertime()
+        if s.core.present then
+            local core=gs.CurrentRock
+            assert(live(core,w)and core:RockTeleport(nativeVector(s.core.position),nativeRotation(s.core.rotation))==true,
+                "Saved Core position is blocked; reset stopped")
+            context()
+            assert(same(gs.CurrentRock,core)and near(vector(core:K2_GetActorLocation()),s.core.position,1),
+                "Saved Core position was adjusted by collision")
+            setCoreMotion(core,{x=0,y=0,z=0});heldCore=key(core);heldVelocity=s.core.velocity
+        end
+        -- The native spawn initially puts the Core at a map marker.
+        -- Finish placing it, even if a participant is still recovering.
+        -- Keep it stationary and leave all rules disarmed in that case.
+        if step.cooldownIssue then
+            resetPending("Bot skills are still recovering. Retry shortly.")
+            error("Bot cooldown reset did not finish participant="..step.cooldownIssue)
+        end
+        if step.healthIssue then resetPending("Health is recovering. Retry shortly.");error(step.healthIssue)end
+        if d.afterRestore then d.afterRestore()end
+    end
+
+    -- Sample only the current world and the saved roster. A paused world
+    -- cannot advance a gameplay timer or an animation to signal readiness.
+    local function fieldReady(s,verified)
+        local w,_,gm,gs=context()
+        if not d.terrainReady(w,gs.CurrentTerrainData)then return false end
+        if s.core.present then
+            local core=gs.CurrentRock
+            if not live(core,w)or not same(core,gm.CurrentRock)or not valid(core.CharacterMovement)then return false end
+            assert(key(core)==heldCore and near(vector(core:K2_GetActorLocation()),s.core.position,1),
+                "Practice Core changed during Retry")
+        else
+            assert(not valid(gs.CurrentRock),"Practice Core changed during Retry")
+        end
+        local players=gs.PlayerArray
+        local count=integer(players:GetArrayNum(),0,12,"roster")
+        assert(count==#s.participants,"Participants changed during Retry")
+        local byId={}
+        for i=1,count do
+            local ps=unwrap(players[i])
+            if not live(ps,w)then return false end
+            byId[key(ps)]=ps
+        end
+        for _,row in ipairs(s.participants)do
+            local ps=assert(byId[row.ps],"Saved participant left Practice")
+            local pawn=ps:GetPawn()
+            if not live(pawn,w)then return false end
+            assert(key(pawn)==row.pawn,"Saved participant changed during Retry")
+            if not pawn:IsFullyInitialized()or pawn:IsDead()or not valid(pawn.CharacterMovement)
+                or not valid(pawn:GetSkinData())then return false end
+            if verified then
+                assert(near(vector(pawn:K2_GetActorLocation()),row.position,1),"A participant moved after Retry")
+            end
+            if row.hadMesh then
+                local mesh=pawn.Mesh
+                if not valid(mesh)or not valid(mesh:GetSkeletalMeshAsset())
+                    or row.hadAnimation and not valid(mesh:GetAnimInstance())then return false end
+            end
+        end
+        return true
+    end
+
+    -- Never yield with UE objects or borrowed structs on the stack. Each
+    -- dispatch re-enters the transaction and proves ownership of the pause.
+    local function restore(s,_,resetPending,progress)
+        local step=progress or {}
+        return transaction(function()
+            local w,pc,gm,gs=context()
+            local frame,now
+            if progress then frame,now=d.retryFrame(w)end
+            if not step.phase then
+                pause:acquire()
+                w,pc,gm,gs=context()
+                heldCore,heldVelocity=nil,nil
+                step.phase="core"
+                if progress then
+                    step.frame,step.started,step.polls=frame,now,0
+                    return false
+                end
+            else
+                step.polls=step.polls+1
+                assert(now>=step.started and now-step.started<RETRY_TIMEOUT_SECONDS and step.polls<RETRY_MAX_POLLS,
+                    "Practice Retry timed out during "..step.phase)
+                if frame==step.frame then return false end
+                step.frame=frame
+                pause:requireOwned()
+            end
+            local started=os.clock()
+            repeat
+                if step.phase=="core"then
+                    restoreCore(s,w,pc,gm,gs,progress)
+                    step.phase="goals"
+                elseif step.phase=="goals"then
+                    heldArena=true
+                    goals:restore(s.goals,true,progress~=nil)
+                    context()
+                    step.phase="hazards"
+                elseif step.phase=="hazards"then
+                    hazards:restore(s.hazards,true)
+                    context()
+                    step.phase="players";step.index=1
+                elseif step.phase=="players"then
+                    restoreParticipant(s.participants[step.index],step)
+                    step.index=step.index+1
+                    if step.index>#s.participants then step.phase="place"end
+                elseif step.phase=="place"then
+                    finishRestore(s,step,resetPending,w,gs)
+                    launch=s.launch
+                    if not progress then return true end
+                    step.phase="ready"
+                    return false
+                else
+                    -- Give the expensive full check a frame of its own. If
+                    -- anything stops being ready, require a fresh stable pair.
+                    if not fieldReady(s,step.verified)then step.verified=nil;return false end
+                    if step.verified then return true end
+                    step.verified=validate(s,"start")
+                    return false
+                end
+            until progress and os.clock()-started>=RETRY_PASS_SECONDS
+            return false
+        end)
+    end
     local lastPause=false
     local self=domain.new({
         context=function()local _,_,_,_,ctx=context(true);return ctx end,
@@ -680,102 +888,7 @@ function M.new(d)
         captureRun=function()return captureScene(true)end,prepareLaunch=prepareLaunch,
         retryEdits=retryEdits,resetSceneEdits=resetSceneEdits,
         validate=validate,beforeRetry=d.beforeRetry,log=d.log,validateRetryRules=d.validateRetryRules,
-        restore=function(s,_,resetPending)
-            local restored=transaction(function()
-            local w,pc,gm,gs=context()
-            pause:acquire()
-            context()
-            heldCore,heldVelocity=nil,nil
-            -- Native positive-delay disable first stops collision/presentation
-            -- and schedules native destruction. Zero takes a different direct
-            -- destruction branch and skips that lifecycle; do not use it.
-            local creations=ownedCreations(s,w)
-            for _,r in ipairs(creations)do
-                context()
-                local actor=StaticFindObject(r.path)
-                assert(live(actor,w)and actor:HasAuthority()and key(actor)==r.id
-                    and valid(actor:GetOwnerPlayerState())and key(actor:GetOwnerPlayerState())==r.owner
-                    and valid(actor:GetInstigatorCharacter())and key(actor:GetInstigatorCharacter())==r.pawn,
-                    "Practice creation changed before reset")
-                actor:DisableAndScheduleDestruction(0.1)
-                context()
-                assert(not live(actor,w)or unwrap(actor.bDisabledAndMarkedForDestruction)==true,
-                    "A creation did not accept its native reset")
-            end
-            -- The post-pause inventory is already definitive if no disable
-            -- callback ran. Keep the second scan after any native dispatch.
-            if #creations>0 then
-                assert(#ownedCreations(s,w)==0,"A new creation appeared while resetting; wait for it to finish")
-            end
-            -- Native Core spawning grants progression, so restore exact saved
-            -- progression after this request, never before it.
-            if s.core.present then
-                d.controls():respawnCore()
-                context();assert(live(gs.CurrentRock,w)and same(gs.CurrentRock,gm.CurrentRock),"Core reset did not finish")
-                setCoreMotion(gs.CurrentRock,{x=0,y=0,z=0})
-            elseif valid(gs.CurrentRock)then
-                pc:PracticeModeDestroyRock_Server();context()
-                assert(not valid(gs.CurrentRock)and not valid(gm.CurrentRock),"Core removal did not finish")
-            end
-            d.controls():setOvertime(s.overtime)
-            context()
-            heldArena=true
-            goals:restore(s.goals,true)
-            context()
-            hazards:restore(s.hazards,true)
-            context()
-            local healthIssue,cooldownIssue
-            for _,row in ipairs(s.participants)do
-                -- Each resolveSaved begins with context(), including the
-                -- cancellation epoch, then resolves the exact live participant.
-                local ps,_,pawn=resolveSaved(row,true)
-                pawn:Respawn_Multicast(false)
-                ps,_,pawn=resolveSaved(row)
-                d.controls():restoreProgression(ps,row.progression)
-                ps,_,pawn=resolveSaved(row)
-                if row.bot then
-                    if not resetBotCooldowns(row)then cooldownIssue=cooldownIssue or row.token end
-                else
-                    ps:PracticeModeClearAllCoolDowns_Server()
-                end
-                ps,_,pawn=resolveSaved(row)
-                ps:AddEnergy(row.energy-number(ps.AttributeSet.Energy.CurrentValue,0,1000000,"current energy"))
-                ps,_,pawn=resolveSaved(row)
-                assert(math.abs(ps.AttributeSet.Energy.CurrentValue-row.energy)<0.05,"Energy restoration did not finish")
-                local healthy,why=restoreHealth(row,ps,pawn)
-                if not healthy then healthIssue=healthIssue or why end
-                pawn.CharacterMovement:StopMovementImmediately()
-                ps,_,pawn=resolveSaved(row)
-                assert(pawn:K2_TeleportTo(nativeVector(row.position),nativeRotation(row.rotation))==true,
-                    "Saved player position is blocked; reset stopped")
-                ps,_,pawn=resolveSaved(row)
-                assert(near(vector(pawn:K2_GetActorLocation()),row.position,1),"Saved player position was adjusted by collision")
-                pawn:ForceNetUpdate();context();ps:ForceNetUpdate();context()
-            end
-            syncOvertime()
-            if s.core.present then
-                local core=gs.CurrentRock
-                assert(live(core,w)and core:RockTeleport(nativeVector(s.core.position),nativeRotation(s.core.rotation))==true,
-                    "Saved Core position is blocked; reset stopped")
-                context()
-                assert(same(gs.CurrentRock,core)and near(vector(core:K2_GetActorLocation()),s.core.position,1),
-                    "Saved Core position was adjusted by collision")
-                setCoreMotion(core,{x=0,y=0,z=0});heldCore=key(core);heldVelocity=s.core.velocity
-            end
-            -- The native spawn initially puts the Core at a map marker.
-            -- Finish placing it, even if a participant is still recovering.
-            -- Keep it stationary and leave all rules disarmed in that case.
-            if cooldownIssue then
-                resetPending("Bot skills are still recovering. Retry shortly.")
-                error("Bot cooldown reset did not finish participant="..cooldownIssue)
-            end
-            if healthIssue then resetPending("Health is recovering. Retry shortly.");error(healthIssue)end
-            if d.afterRestore then d.afterRestore()end
-            return true
-            end)
-            launch=s.launch
-            return restored
-        end,
+        restore=restore,stageRetry=d.retryFrame~=nil,
         startCore=function(s)
             return transaction(function()
             local _,_,_,gs=context()
@@ -810,7 +923,18 @@ function M.new(d)
                 clean,why=hazards:stop();assert(clean,why);context()
                 -- Capture after the held Core/timers have been normalized,
                 -- before physics advances or any manual bot input is sent.
-                if beforeResume then syncOvertime();beforeResume();context();pause:requireOwned()end
+                if beforeResume then
+                    syncOvertime()
+                    local scene=beforeResume()
+                    context();pause:requireOwned()
+                    -- Start and Retry must see the same goals. Keep native
+                    -- writes outside the recoverable capture refusal path.
+                    if scene and scene.goals.resetForRun then
+                        assert(goals:restore(scene.goals,false),"Practice goal reset failed")
+                        context();pause:requireOwned()
+                        if d.log then d.log("SCENARIO goals_reset=start barriers="..#scene.goals.barriers.." gates="..#scene.goals.gates)end
+                    end
+                end
                 pause:release();heldCore,heldVelocity,heldArena=nil,nil,nil;return true
             end)
         end,

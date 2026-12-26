@@ -45,6 +45,9 @@ function M.new(d)
     -- The field and its accepted instructions always advance together. Each
     -- bot has its own scalar budget, separate from the participants and Core.
     local checkpoint,checkpointRules,fromStart,pendingRetry
+    -- A discard prompt has not changed the field. A running reset owns the
+    -- pause and keeps only detached checkpoint data between game frames.
+    local reset,advancing
     local retryUnavailable,keepsHazards,heldRetry,startCaptureFailed
     local restoreGeneration=0
     local cleanupPending,releasing
@@ -237,6 +240,58 @@ function M.new(d)
         if pendingRetry then pendingRetry=nil;notify()end
         return true
     end
+    local function advanceReset(job)
+        advancing=true
+        local ok,done=pcall(function()
+            current()
+            local restored=d.restore(job.scene,true,function(message)job.recovery=message end,job.progress)
+            current()
+            if job.progress and restored==false then return false end
+            assert(restored==true,"Saved setup restoration was rejected")
+            -- Arm once, after the last readiness check and before releasing motion.
+            if job.play and not job.progress and not job.scene.core.present and d.prepareLaunch then
+                d.prepareLaunch(false,#job.recipes>0)
+                current()
+            end
+            assert(d.restoreRules(job.recipes,job.play)==true,"Saved bot instructions were rejected")
+            current()
+            if job.play then
+                assert(d.startCore(job.scene)==true,"Saved Core motion was rejected")
+                current()
+                if d.startManualRules then assert(d.startManualRules()==true,"A bot could not start")end
+                current()
+            end
+            return true
+        end)
+        advancing=false
+        if ok and not done then
+            if not reset then
+                reset=job;self.retrying=true
+                waiting=true;heldRetry=false;status="Restoring setup";notify()
+            end
+            return false
+        end
+        reset=nil;self.retrying=false
+        self.busy=false;operationEpoch=nil
+        if not ok then failed(done,job.recovery);error(done,0)end
+        waiting=not job.play;heldRetry=waiting;self.retryCount=self.retryCount+1
+        restoreGeneration=restoreGeneration+1
+        startCaptureFailed=false;retryUnavailable=nil
+        if d.resetSceneEdits then d.resetSceneEdits(checkpoint)end
+        status=waiting and "Setup restored. Start when ready."or "Drill running"
+        notify()
+        return true
+    end
+    function self:progressRetry()
+        if not reset or advancing then return false end
+        return advanceReset(reset)
+    end
+    local function cancelReset()
+        -- A synchronous native callback can cancel a pass in progress. Leave
+        -- its epoch in place so current() rejects any following write.
+        if not reset or advancing then return end
+        reset=nil;self.retrying=false;self.busy=false;operationEpoch=nil
+    end
     local function retry(runNow,confirm)
         admit(true)
         if confirm and not pendingRetry then return false,"retryCancelled"end
@@ -276,37 +331,14 @@ function M.new(d)
             return specs,scalarCopy(checkpoint)
         end)
         if not ready then refusePreflight(recipes,previous~=nil)end
-        local recoveryStatus
-        local ok,result=pcall(function()
-            d.stopRules("Restoring saved setup")
-            current()
-            assert(d.restore(scalarCopy(restoring),true,function(message)recoveryStatus=message end)==true,
-                "Saved setup restoration was rejected")
-            current()
-            -- Restore while paused. Arm once before motion and release the
-            -- actual saved timer phases without recapturing a new checkpoint.
-            if runNow and not restoring.core.present and d.prepareLaunch then
-                d.prepareLaunch(false,#recipes>0)
-                current()
-            end
-            assert(d.restoreRules(recipes,runNow)==true,"Saved bot instructions were rejected")
-            current()
-            if runNow then
-                assert(d.startCore(restoring)==true,"Saved Core motion was rejected")
-                current()
-                if d.startManualRules then assert(d.startManualRules()==true,"A bot could not start")end
-                current()
-            end
-            return not runNow
-        end)
-        self.busy=false;operationEpoch=nil
-        if not ok then failed(result,recoveryStatus);error(result,0)end
-        waiting=result;heldRetry=result;self.retryCount=self.retryCount+1
-        restoreGeneration=restoreGeneration+1
-        startCaptureFailed=false;retryUnavailable=nil
-        if d.resetSceneEdits then d.resetSceneEdits(checkpoint)end
-        status=waiting and "Setup restored. Start when ready."or "Drill running"
-        notify();return self:snapshot()
+        local ok,why=pcall(d.stopRules,"Restoring saved setup")
+        if not ok then
+            self.busy=false;operationEpoch=nil
+            failed(why);error(why,0)
+        end
+        local progress=runNow and d.stageRetry and {hasRules=#recipes>0}or nil
+        advanceReset({scene=restoring,recipes=recipes,play=runNow,progress=progress})
+        return self:snapshot()
     end
     function self:retry(runNow)return retry(runNow,false)end
     function self:confirmRetry(runNow)return retry(runNow,true)end
@@ -343,19 +375,23 @@ function M.new(d)
         local function beforeResume()
             -- The adapter has resolved held timers and velocity. Physics and
             -- immediate bot actions have not yet advanced the starting scene.
-            local ready,data=pcall(function()
+            local ready,data,scene=pcall(function()
                 local before=current()
-                return checkedCheckpoint(before,d.captureRun(),recipes,needsCore)
+                local captured=d.captureRun()
+                return checkedCheckpoint(before,captured,recipes,needsCore),captured
             end)
             current()
-            if ready then nextCheckpoint=data
-            else
-                -- An active cast can require world ticks to finish. Release
-                -- the pause without firing the drill or replacing its baseline.
-                captureIssue=tostring(data)
-                d.stopRules("Setup capture unavailable: "..captureIssue)
-                current()
+            -- The checkpoint owns its detached copy. The adapter may now
+            -- apply the validated starting scene before releasing the pause.
+            if ready then
+                nextCheckpoint=data
+                return scene
             end
+            -- An active cast can require world ticks to finish. Release
+            -- the pause without firing the drill or replacing its baseline.
+            captureIssue=tostring(data)
+            d.stopRules("Setup capture unavailable: "..captureIssue)
+            current()
         end
         local ok,result=pcall(function()
             -- Re-arm before releasing the Core, so the first crossing cannot
@@ -400,6 +436,7 @@ function M.new(d)
     end
     function self:invalidate(reason)
         cancellationEpoch=cancellationEpoch+1
+        cancelReset()
         invalid=tostring(reason or "Practice setup changed");waiting=false
         pendingRetry=nil;startCaptureFailed=false
         status="Start a new setup after changing the participants or arena"
@@ -411,6 +448,7 @@ function M.new(d)
         if stopped and not cleanupPending and not releasing then return true end
         if not stopped then
             cancellationEpoch=cancellationEpoch+1
+            cancelReset()
             stopped=true;waiting=false;status=tostring(reason or "Practice ended")
             pcall(d.stopRules,status);checkpoint=nil;checkpointRules=nil;pendingRetry=nil;retryUnavailable=nil
         end
@@ -453,7 +491,7 @@ function M.new(d)
             retryKeepsGoals=checkpoint~=nil and checkpoint.goals~=nil and checkpoint.goals.keepsLive==true,
             canSave=not self.busy and not stopped,readyToStart=canStart,canStart=canStart,waiting=waiting,paused=waiting,
             canEdit=not self.busy and not stopped and not cleanupPending,
-            busy=self.busy,generation=self.generation,participantCount=checkpoint and #checkpoint.participants or 0,
+            busy=self.busy,retrying=self.retrying==true,generation=self.generation,participantCount=checkpoint and #checkpoint.participants or 0,
             ruleCount=checkpoint and checkpoint.ruleCount or 0,retryCount=self.retryCount,status=status,error=fault or invalid,
             cleanupPending=cleanupPending~=nil,cleanupError=cleanupPending,
             unavailableReason=unavailable,startUnavailableReason=startUnavailable,movingCore=checkpoint and hasMotion(checkpoint)or false}

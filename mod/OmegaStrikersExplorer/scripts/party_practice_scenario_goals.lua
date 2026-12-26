@@ -151,6 +151,23 @@ function M.new(d)
             initialDelay=finite(a.TryOpenGatesInitialDelayTime,0,86400,"gate initial timer delay"),
             openTimer=timerState(a,"TryStartOpeningGates","TryOpenGatesTimer"),closeTimer=timerState(a,"CloseGate","CloseGatesDelayTimer")}
     end
+    -- Reconstruct the closed pose from this wall's own native anchor. The
+    -- shipping OpenGate graph uses the default direction and axis again on
+    -- the next break. CloseGate itself would start an animation while paused.
+    local function closedGate(s)
+        s.position=vec(s.initial);s.starting=vec(s.initial);s.next=vec(s.initial)
+        s.direction=s.defaultDirection
+        s.final=vec(s.initial)
+        local axis=s.yAxis and "Y" or "X"
+        s.final[axis]=finite(s.final[axis]+s.direction*s.distance,-100000,100000,"gate destination")
+        s.moving=false;s.hidden=false;s.collision=true
+        s.closeTimer={exists=false}
+        -- The final break removes TryStartOpeningGates. Match the first
+        -- firing of SetTimerToTryOpenGates, preserving a still-running phase.
+        if not s.openTimer.exists then
+            s.openTimer={exists=true,paused=false,remaining=finite(s.interval+s.initialDelay,0.000001,86400,"gate timer delay")}
+        end
+    end
     local function validate(saved,mode)
         assert(type(saved)=="table"and saved.version==1,"Saved goal setup is unavailable")
         local now,objects=inventory()
@@ -205,38 +222,50 @@ function M.new(d)
     function self:capture(implicit)
         assert(not held,"Start or cancel the restored setup before saving again")
         local result,objects=inventory();result.version=1;result.requiresStart=false
-        -- Never snapshot half of a barrier/gate transition. A manual Save
-        -- still promises exact state. An implicit Start can keep the whole
-        -- goal system live while restoring the field and player positions.
-        local allowLive=implicit==true
-        for _,row in ipairs(result.barriers)do if coupled[row.class]then allowLive=false end end
-        local function transient(why)
-            if not allowLive then error(why)end
-            result.keepsLive=true
-        end
+        -- A new drill starts with intact goals, even when the previous shot
+        -- is still breaking a barrier. Explicit saves preserve the exact field.
+        -- Never reset a linked barrier independently of its arena hazard.
+        local fresh=implicit==true
+        for _,row in ipairs(result.barriers)do if coupled[row.class]then fresh=false end end
         local enabled={}
         for _,row in ipairs(result.barriers)do
             local a=objects[row.id];row.team=finite(a.AssignedTeam,0,2,"barrier team")
             local state,t=barrierState(a)
-            if state==1 or t.exists then transient("Wait for the goal barrier to finish breaking before saving")end
+            if fresh and (state~=0 or t.exists)then
+                result.resetForRun=true;state=0
+            else
+                assert(state~=1 and not t.exists,"Wait for the goal barrier to finish breaking before saving")
+            end
             row.state=state;if state~=2 then enabled[row.team]=true end
         end
         for _,row in ipairs(result.gates)do
             row.state=gateState(objects[row.id]);local s=row.state
-            if s.moving or s.closeTimer.exists then transient("Wait for the goal gates to stop moving before saving")end
-            if s.openTimer.exists and not enabled[s.team]then transient("Wait for the goal gates to finish opening before saving")end
+            if fresh then
+                if s.moving or s.closeTimer.exists or s.hidden or not s.collision
+                    or not s.openTimer.exists or not near(s.position,s.initial,0.01)then
+                    closedGate(s);result.resetForRun=true
+                end
+            else
+                assert(not s.moving and not s.closeTimer.exists,"Wait for the goal gates to stop moving before saving")
+                assert(not s.openTimer.exists or enabled[s.team],"Wait for the goal gates to finish opening before saving")
+            end
             if s.openTimer.exists and not s.openTimer.paused then result.requiresStart=true end
         end
-        if result.keepsLive then result.requiresStart=false end
         return result
     end
     function self:validate(saved,mode)validate(saved,mode);return true end
-    function self:restore(saved,hold)
+    -- A typical rapid retry has not changed either gate. Replaying all the
+    -- replication handlers and teleporting a stationary wall is costly. Read
+    -- the actual fields after the barrier callbacks, including hidden gates.
+    local function unchangedGate(a,s)
+        return not a.IsCurrentlyOpening and a.GameHidden==s.hidden and a.CollisionEnabled==s.collision
+            and a.MoveDirection==s.direction and a.OpeningMoveSpeed==s.speed and a.OvertimeActive==s.overtime
+            and near(s.starting,a.StartingLocation,0.001)and near(s.final,a.FinalLocation,0.001)
+            and near(s.next,a.NextLocation,0.001)and near(s.position,a:K2_GetActorLocation(),0.001)
+            and near(s.rotation,a:K2_GetActorRotation(),0.001)
+    end
+    function self:restore(saved,hold,skipUnchanged)
         local objects=validate(saved) -- Complete inventory/config validation before any mutation.
-        if saved.keepsLive then
-            assert(not held,"Previous goal timers are still held")
-            return true
-        end
         local pending={};held={saved=saved,timers=pending}
         -- First retire every old callback; none may consume restored barrier state mid-restore.
         for _,row in ipairs(saved.gates)do
@@ -253,17 +282,21 @@ function M.new(d)
         end
         for _,row in ipairs(saved.gates)do
             local a,s=objects[row.id],row.state;local function check()guard(row,a)end
-            check();a:FlushNetDormancy();check()
-            a.MoveDirection=s.direction;a.FinalLocation=vec(s.final);a.NextLocation=vec(s.next)
-            a.OpeningMoveSpeed=s.speed;a.OvertimeActive=s.overtime
             check()
-            setRep(a,"StartingLocation",vec(s.starting),14,nil,check)
-            setRep(a,"IsCurrentlyOpening",false,11,"OnRep_IsCurrentlyOpening",check)
-            setRep(a,"GameHidden",s.hidden,12,"OnRep_GameHidden",check)
-            setRep(a,"CollisionEnabled",s.collision,13,"OnRep_CollisionEnabled",check)
-            a:K2_SetActorLocation(vec(s.position),false,{},true);check();a:K2_SetActorRotation(s.rotation,true);check()
-            assert(near(vec(a:K2_GetActorLocation()),s.position,0.01)and near(rot(a:K2_GetActorRotation()),s.rotation,0.01),"Goal gate position did not restore")
-            a:ForceNetUpdate();check()
+            if not skipUnchanged or not unchangedGate(a,s)then
+                a:FlushNetDormancy();check()
+                a.MoveDirection=s.direction;a.FinalLocation=vec(s.final);a.NextLocation=vec(s.next)
+                a.OpeningMoveSpeed=s.speed;a.OvertimeActive=s.overtime
+                check()
+                setRep(a,"StartingLocation",vec(s.starting),14,nil,check)
+                setRep(a,"IsCurrentlyOpening",false,11,"OnRep_IsCurrentlyOpening",check)
+                setRep(a,"GameHidden",s.hidden,12,"OnRep_GameHidden",check)
+                setRep(a,"CollisionEnabled",s.collision,13,"OnRep_CollisionEnabled",check)
+                a:K2_SetActorLocation(vec(s.position),false,{},true);check();a:K2_SetActorRotation(s.rotation,true);check()
+                assert(near(vec(a:K2_GetActorLocation()),s.position,0.01)and near(rot(a:K2_GetActorRotation()),s.rotation,0.01),"Goal gate position did not restore")
+                a:ForceNetUpdate();check()
+            end
+            -- Even an untouched gate needs the exact saved timer phase.
             if s.openTimer.exists then
                 -- Claim the eventual pause before native dispatch, retaining
                 -- cleanup even if a timer call throws after taking effect.

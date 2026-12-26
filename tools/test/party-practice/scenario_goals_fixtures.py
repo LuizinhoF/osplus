@@ -134,28 +134,92 @@ CASES = {
         assert(count==2,name)
       end
     ''',
+    'rapid retries only move changed gates and always restore both timer phases': r'''
+      local s=m:capture(true);advance(.02)
+      G1.GameHidden=true;G1.CollisionEnabled=false
+      m:restore(s,true,true)
+      local moved,notified=0,0
+      for _,call in ipairs(CALLS)do
+        if call=='position'then moved=moved+1 end
+        if call=='rep:collision'then notified=notified+1 end
+      end
+      assert(moved==1 and notified==1 and G1.CollisionEnabled and not G1.GameHidden)
+      assert(timer(G2,'TryStartOpeningGates').paused and timer(G2,'TryStartOpeningGates').remaining==.04)
+      m:start(s);CALLS={};m:restore(s,true,true)
+      assert(not table.concat(CALLS,','):find('position',1,true))
+      m:start(s);assert(not timer(G2,'TryStartOpeningGates').paused)
+    ''',
     'replication callback cancellation prevents next gate field write': r'''
       s=m:capture();G1.GameHidden=true
       function G1:OnRep_IsCurrentlyOpening()CANCELLED=true end
       fails(function()m:restore(s,true)end,'setup reset cancelled')
       assert(G1.GameHidden and not table.concat(CALLS,','):find('dirty:12:',1,true))
     ''',
-    'implicit moving gate leaves native goal state untouched': r'''
-      G1.IsCurrentlyOpening=true;s=m:capture(true)
-      assert(s.keepsLive and not s.requiresStart and #CALLS==0)
-      G1.IsCurrentlyOpening=false;G1.position.X=750;B1.TerrainBreakoutState=2
-      m:restore(s,true);m:start(s);assert(#CALLS==0 and G1.position.X==750 and B1.TerrainBreakoutState==2)
-      G2.owner=PC;fails(function()m:restore(s,true)end,'changed owner');assert(#CALLS==0)
+    'Atlas Lab final breaks before Start and repeated Retry restore both goals': r'''
+      WORLD.name='GameMapAtlasLab';GS.CurrentTerrainData.name='/Game/Prometheus/DataAssets/GameTerrainData/CompetitiveTerrains/GTD_Lab.GTD_Lab'
+      local terrain=object('terrainLevel');terrain.OwningWorld=WORLD
+      function STREAM:GetLoadedLevel()return terrain end
+      BARRIERS={};GATES={}
+      for i=1,4 do
+        local team=i<=2 and 1 or 2
+        local b=makeBarrier('atlas'..i,team,0,'Terrain_Breakout_Sphere_AtlasLab')
+        function b:GetLevel()return terrain end
+        BARRIERS[i]=b
+        local g=makeGate('atlasGate'..i,team)
+        g.DefaultMoveDirection=i%2==0 and -1 or 1
+        g.InitialLocation=vec(g.DefaultMoveDirection*225,team==1 and 1437.5 or -1437.5,0)
+        GATES[i]=g
+      end
+      local function open(moving)
+        for i,g in ipairs(GATES)do
+          BARRIERS[i].TerrainBreakoutState=2
+          local t=timer(g,'TryStartOpeningGates');if t then t.exists=false end
+          g.IsCurrentlyOpening=moving;g.GameHidden=not moving;g.CollisionEnabled=false
+          g.position=vec(900,700,0);g.StartingLocation=clone(g.position)
+        end
+      end
+      local function check(paused)
+        for i,g in ipairs(GATES)do
+          assert(BARRIERS[i].TerrainBreakoutState==0 and g.position.X==g.InitialLocation.X and g.position.Y==g.InitialLocation.Y)
+          assert(not g.IsCurrentlyOpening and g.CollisionEnabled and not g.GameHidden and g.wrapperCollision)
+          assert(g.StartingLocation.X==g.InitialLocation.X and g.MoveDirection==g.DefaultMoveDirection)
+          local t=assert(timer(g,'TryStartOpeningGates'))
+          assert(t.id==g.TryOpenGatesTimer and t.paused==paused and math.abs(t.remaining-1.1)<.00001)
+        end
+      end
+      for _,moving in ipairs({true,false})do
+        open(moving);local count=#CALLS;local s=m:capture(true)
+        assert(s.resetForRun and not s.keepsLive and s.requiresStart and #CALLS==count)
+        m:restore(s,false);check(false)
+        for i=1,3 do
+          open(i==2);m:restore(s,true,true);check(true);advance(10);m:start(s);check(false)
+        end
+      end
     ''',
-    'implicit breaking barrier and closing gate never restore partial timer state': r'''
+    'Start retires pending barrier disable and gate close without replaying the transition': r'''
       B1.TerrainBreakoutState=1;B1.TimerHandle_DisableAfterDelay=addTimer(B1,'TryDisableAfterDelay',.15)
-      s=m:capture(true);assert(s.keepsLive);m:restore(s,true);m:start(s);assert(#CALLS==0)
-      B1.TerrainBreakoutState=0;TIMERS[B1.TimerHandle_DisableAfterDelay].exists=false
       G1.CloseGatesDelayTimer=addTimer(G1,'CloseGate',.4)
-      s=m:capture(true);assert(s.keepsLive);m:restore(s,true);m:start(s);assert(#CALLS==0)
+      G1.MoveDirection=-1;G1.position.X=350
+      s=m:capture(true);assert(s.resetForRun and #CALLS==0);m:restore(s,false)
+      assert(B1.TerrainBreakoutState==0 and not timer(B1,'TryDisableAfterDelay') and not timer(G1,'CloseGate'))
+      assert(G1.position.X==100 and G1.MoveDirection==1 and timer(G2,'TryStartOpeningGates').remaining==.04)
+    ''',
+    'Start with a broken barrier still validates ownership before any write': r'''
+      B1.TerrainBreakoutState=2;s=m:capture(true);assert(s.resetForRun and s.barriers[1].state==0)
+      G2.owner=PC;fails(function()m:restore(s,false)end,'changed owner');assert(#CALLS==0)
+    ''',
+    'a closing gate uses its authored axis and preserves overtime on the next break': r'''
+      G1.ShouldOpenAlongYAxis=true;G1.DefaultMoveDirection=-1;G1.OvertimeActive=true
+      G1.IsCurrentlyOpening=true;G1.position.Y=120
+      local s=m:capture(true);m:restore(s,false)
+      assert(G1.position.Y==200 and G1.FinalLocation.Y==-400 and G1.FinalLocation.X==100 and G1.OvertimeActive)
+    ''',
+    'invalid derived gate destination refused before touching barriers': r'''
+      B1.TerrainBreakoutState=2;G1.IsCurrentlyOpening=true;G1.TotalMoveDistance=100000
+      fails(function()m:capture(true)end,'gate destination');assert(#CALLS==0 and B1.TerrainBreakoutState==2)
     ''',
     'stable implicit capture still restores barriers and gate timers': r'''
-      s=m:capture(true);assert(not s.keepsLive and s.requiresStart)
+      s=m:capture(true);assert(not s.keepsLive and not s.resetForRun and s.requiresStart)
       B1.TerrainBreakoutState=2;m:restore(s,true);assert(B1.TerrainBreakoutState==0)
       m:start(s);assert(not timer(G1,'TryStartOpeningGates').paused)
     ''',

@@ -214,8 +214,8 @@ end
 local function stopArenaServices()
     local t=entry and entry.scenarioTiming and entry.scenarioTiming.retry
     if t then
-        log(string.format("PERF action=retry samples=%d failed=%d mean_ms=%.2f max_ms=%.2f",
-            t.count,t.failed,t.totalMs/t.count,t.maxMs))
+        log(string.format("PERF action=retry samples=%d failed=%d mean_ms=%.2f max_ms=%.2f max_pass_ms=%.2f",
+            t.count,t.failed,t.totalMs/t.count,t.maxMs,t.maxPassMs or t.maxMs))
         entry.scenarioTiming=nil
     end
     for _,service in pairs(arenaServices.active)do service:stop()end
@@ -2572,6 +2572,10 @@ function M.ensureScenario()
         end
         savedSetup.runtime=savedSetup.factory.new({context=M.controlContext,controls=M.currentControls,valid=valid,
             findStatic=M.findStatic,
+            terrainReady=terrainReady,
+            retryFrame=function(w)
+                return H.GetKismetSystemLibrary():GetFrameCount(),H.GetGameplayStatics():GetRealTimeSeconds(w)
+            end,
             setupPauseChanged=practiceUI and practiceUI.setupPauseChanged,
             partyKey=function()return assert(party and party.key,"Native party is unavailable")end,
             captureRules=M.captureScenarioRules,coreFloor=M.coreFloor,
@@ -2640,8 +2644,8 @@ function M.scenarioAction(kind,revision,forStart)
         local world,_,gm=M.controlContext()
         arenaServices.ensureGoalSaveReceiver(world,gm)
     end
-    -- Low-level Retry can stop at the restored checkpoint. All player
-    -- entrypoints run immediately unless the host opted into a held reset.
+    -- All player entrypoints share the automatic resume path unless the host
+    -- chose to stay paused at the restored checkpoint.
     local runNow=retry and saved.retryHold~=true
     if retry then
         assert(not arenaServices.retryLookups,"A setup reset is already running")
@@ -2656,8 +2660,8 @@ function M.scenarioAction(kind,revision,forStart)
         -- teams and tokens after respawn. Core rebinding runs independently.
         -- Real roster and skin changes still request their own refresh.
     end
-    -- The immediate intent path runs between maintenance samples. Keep one
-    -- scalar summary per action. Flush Retry totals once on exit or travel.
+    -- Count only game-thread work in action timing. Track the longest pass
+    -- separately from the elapsed time spent waiting for frames.
     if owner==entry and world==entry.world and revision==state.revision then
         local metrics=entry.scenarioTiming
         if not metrics or metrics.world~=world or metrics.revision~=revision then
@@ -2670,12 +2674,59 @@ function M.scenarioAction(kind,revision,forStart)
         t.maxMs=math.max(t.maxMs,t.lastMs)
         t.count=t.count+1
         if not invoked or not ok then t.failed=t.failed+1 end
+        if retry then
+            t.maxPassMs=math.max(t.maxPassMs or 0,t.lastMs)
+            if invoked and ok and saved.retrying then
+                t.pending={started=started,work=t.lastMs,peak=t.lastMs,passes=1}
+            end
+        end
         metrics[metric]=t
     end
     if not invoked then error(ok,0) end
     assert(ok,why or "Saved setup could not be restored")
-    if retry and practiceUI and practiceUI.feedback then practiceUI.feedback("reset",revision) end
+    if retry and not saved.retrying and practiceUI and practiceUI.feedback then practiceUI.feedback("reset",revision) end
     return true
+end
+function M.progressRetry()
+    local saved=savedSetup.runtime
+    if not saved or not saved.retrying then return end
+    local owner,revision,started=entry,state.revision,os.clock()
+    local metrics=owner and owner.scenarioTiming
+    local t=metrics and metrics.retry
+    local pending=t and t.pending
+    -- Only static lookups can be reused, and only within this one pass.
+    arenaServices.retryLookups={}
+    local ok,done=pcall(function()
+        assert(owner and owner.stage=="active" and owner.role=="host" and not assignedTravel
+            and not owner.nativeJoinObserved and not owner.menuExitRequested and not owner.mapSelection
+            and not owner.characterSelection and not owner.visualPending and not owner.botSelection
+            and not owner.botSpawn and not owner.botRemoval and not M.queueChanging(),"Practice changed during Retry")
+        return saved:progressRetry()
+    end)
+    arenaServices.retryLookups=nil
+    if not ok then
+        if saved.retrying then pcall(saved.invalidate,saved,"Practice changed during Retry")end
+        log("SCENARIO Retry stopped: "..tostring(done))
+    end
+    if entry~=owner or revision~=state.revision or saved~=savedSetup.runtime then return end
+    if pending then
+        local now=os.clock()
+        local ms=math.max(0,(now-started)*1000)
+        pending.passes=pending.passes+1
+        pending.work=pending.work+ms
+        pending.peak=math.max(pending.peak,ms)
+        t.totalMs=t.totalMs+ms
+        t.maxPassMs=math.max(t.maxPassMs,ms)
+        t.lastMs=pending.work
+        t.maxMs=math.max(t.maxMs,t.lastMs)
+        if not ok or done then
+            t.pending=nil
+            if not ok then t.failed=t.failed+1 end
+            log(string.format("PERF retry passes=%d work_ms=%.2f max_pass_ms=%.2f elapsed_ms=%.2f completed=%s",
+                pending.passes,pending.work,pending.peak,(now-pending.started)*1000,tostring(ok)))
+        end
+    end
+    if ok and done and practiceUI and practiceUI.feedback then pcall(practiceUI.feedback,"reset",revision) end
 end
 function M.scenarioFailure(revision)
     local failure=entry and entry.scenarioFailure
@@ -5825,6 +5876,8 @@ function M.init(ui)
     local nextMaintenance, nextTransition = 0, 0
     LoopInGameThreadWithDelay(30, function()
         local now = os.clock()
+        -- Retry progresses even between maintenance ticks and without UI input.
+        if savedSetup.runtime and savedSetup.runtime.retrying then M.progressRetry() end
         if not entry and queue and queue.takeHomeIntent and queue.takeHomeIntent() then nextMaintenance = 0 end
         if now < nextMaintenance and nextMaintenance - now <= 0.5 then
             if not practiceUI or not entry or entry.stage ~= "active" or assignedTravel

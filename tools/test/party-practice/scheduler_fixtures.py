@@ -103,6 +103,13 @@ CASES = {
     """,
     "unrelated menus leave the lobby idle": "entry=nil;state.stage='home';pulse();menuChanged('Other_C');pulse(.03);assert(COUNTS.tick==1 and COUNTS.uiTick==1)",
     "active Practice does not consume a Home wake": "pulse();menuChanged('WBP_GameModeSelectModal_C');pulse(.03);assert(COUNTS.tick==1 and COUNTS.uiTick==1 and queue.takeHomeIntent() and not queue.takeHomeIntent())",
+    "automatic Retry progresses between maintenance passes without new clicks": """
+       pulse()
+       savedSetup.runtime={retrying=true}
+       function M.progressRetry()engine('retryPass');if COUNTS.retryPass==2 then savedSetup.runtime.retrying=false end end
+       pulse(.03);pulse(.03);pulse(.03)
+       assert(COUNTS.retryPass==2 and COUNTS.uiTick==1 and COUNTS.tick==1)
+    """,
     "idle fast passes do not touch engine, repeat network or scan UI": "pulse();local n=#EVENTS;for i=1,16 do pulse(.03)end;assert(#EVENTS==n);pulse(.03);assert(COUNTS.tick==2 and COUNTS.uiTick==2)",
     "button notification wakes only the UI once": "pulse();WAKE=true;pulse(.03);pulse(.03);assert(COUNTS.tick==1 and COUNTS.uiTick==2 and COUNTS.setup==1 and not WAKE)",
     "maintenance consumes a concurrent intent once": "pulse();WAKE=true;pulse();pulse(.03);assert(COUNTS.uiTick==2 and not WAKE)",

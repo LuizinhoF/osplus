@@ -81,13 +81,17 @@ leave the Retry point alone.
   The paused field, launch and detached bot recipes belong to the same attempt.
   Commit after successful resume and initial dispatch. A failed capture releases
   the pause into free play with the drill disarmed and the prior checkpoint intact.
+  On arenas with independent goal barriers, Start closes both goals and restores
+  every barrier before play resumes, even if a goal is still opening.
   Manual sequences begin after the pause is released.
   Triggered sequences wait for their condition. A drill with bots prepares
   a missing Core before arming. Setup offers floor position, aim and a speed
   of 0–3000 units per second. Aiming from rest sets 1000. With speed and no
   explicit aim, the host targets the opposing goal or its spawn direction.
 - **Retry** restores supported participant, Core, goal-barrier and saved hazard
-  state and the recipes captured at Start. The default is immediate playback.
+  state and the recipes captured at Start. **Retry · Play** holds the field
+  while the host restores the setup across frames. The Core and bots resume
+  after the terrain, participants and Core pass checks on two separate frames.
   Changed recipes, marked positions, level edits, Overtime or a changed launch
   require **Discard & Retry**. Cancel leaves edits intact. A different edit
   or replay mode invalidates consent. Movement, execution progress and natural
@@ -117,6 +121,15 @@ leave the Retry point alone.
 
 UI projection is generation-driven. Checkpoint validation runs at the explicit
 operation boundary; bot playback must not introduce background world scans.
+
+For Retry, compare the same setup and camera over several attempts. In
+`practice.log`, each automatic `PERF retry` line separates time in Lua calls
+(`work_ms`), the longest pass (`max_pass_ms`) and the full pause including
+time between passes (`elapsed_ms`). The travel or exit summary aggregates
+work per attempt. Compare with frame times on the host and guest. The host
+can check the striker mesh and animation instance, but cannot observe when
+the guest's GPU finishes rendering. The host stops a stalled reset after
+ten seconds and releases its pause without starting the bots.
 
 ## Compatibility
 

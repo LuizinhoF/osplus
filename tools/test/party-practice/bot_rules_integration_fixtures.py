@@ -171,6 +171,38 @@ end}
 '''
 
 CASES = {
+    'staged_retry_caches_only_within_a_pass_and_fires_feedback_on_completion':r'''
+      local saved=M.ensureScenario()
+      local last,passes,heard,ms=nil,0,0,0
+      os.clock=function()return ms/1000 end
+      function saved:retry()self.retrying=true;ms=ms+4;return true end
+      function saved:progressRetry()
+        assert(arenaServices.retryLookups and last~=arenaServices.retryLookups)
+        passes=passes+1;last=arenaServices.retryLookups
+        ms=ms+passes
+        self.retrying=passes<3;return not self.retrying
+      end
+      practiceUI={feedback=function(name,rev)assert(name=='reset' and rev==11);heard=heard+1 end}
+      M.scenarioAction('retry',11)
+      for i=1,3 do
+        assert(heard==0 and not arenaServices.retryLookups)
+        ms=ms+30;M.progressRetry()
+      end
+      M.progressRetry()
+      local t=entry.scenarioTiming.retry
+      assert(heard==1 and passes==3 and not arenaServices.retryLookups and not t.pending)
+      assert(t.count==1 and t.failed==0 and math.abs(t.lastMs-10)<.01 and t.maxPassMs==4)
+    ''',
+    'match_found_between_retry_passes_cancels_without_resuming_or_playing_feedback':r'''
+      local saved=M.ensureScenario()
+      local cancelled,events=0,0
+      function saved:retry()self.retrying=true;return true end
+      function saved:progressRetry()events=events+1 end
+      function saved:invalidate()cancelled=cancelled+1;self.retrying=false end
+      practiceUI={feedback=function()events=events+1 end}
+      M.scenarioAction('retry',11);assignedTravel=true;M.progressRetry();M.progressRetry()
+      assert(cancelled==1 and events==0 and not arenaServices.retryLookups and entry.scenarioTiming.retry.failed==1)
+    ''',
     'audio_reset_waits_for_confirmation_and_success':r'''
       local heard={}
       practiceUI={feedback=function(name,revision)assert(revision==11);heard[#heard+1]=name end}

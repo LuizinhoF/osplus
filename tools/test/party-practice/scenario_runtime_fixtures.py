@@ -178,7 +178,7 @@ for _,kind in ipairs({'goals','hazards'})do
   return {capture=function(_,implicit)
     if kind=='goals' and MOVING_GATE then
       assert(implicit,'Wait for goals')
-      return {version=1,phase=7,keepsLive=true}
+      return {version=1,phase=7,resetForRun=true,barriers={1,2,3,4},gates={1,2,3,4}}
     end
     if ON_CAPTURE then ON_CAPTURE(kind)end
     if REJECT_CAPTURE==kind then error('cannot save '..kind)end
@@ -202,7 +202,7 @@ local function copy(v)
  local t={} for k,item in pairs(v)do t[k]=copy(item)end return t
 end
 function make()
- return MODULE.new({beforeRetry=BEFORE_RETRY,context=function()
+ return MODULE.new({beforeRetry=BEFORE_RETRY,retryFrame=RETRY_FRAME,terrainReady=TERRAIN_READY,context=function()
    if CONTEXT_CALLS then CONTEXT_CALLS=CONTEXT_CALLS+1 end
    return WORLD,PC,GM,GS,ROLE,REV
  end,controls=function()return CONTROLS end,
@@ -226,9 +226,111 @@ function make()
  end,
  startManualRules=function()assert(not PAUSED);MANUAL_STARTS=MANUAL_STARTS+1;return true end})
 end
+function staged(slow)
+ local frame,time,cpu=1,0,0
+ RETRY_FRAME=function(w)assert(w==WORLD);return frame,time end
+ TERRAIN_READY=function(w,t)assert(w==WORLD and t==GS.CurrentTerrainData);return not LOADING end
+ os.clock=function()if slow then cpu=cpu+.012 end;return cpu end
+ local c=make()
+ local function pump(dt)
+  frame=frame+1;time=time+(dt or .033)
+  return c:progressRetry()
+ end
+ return c,pump
+end
 function fail(fn,contains)local ok,err=pcall(fn);assert(not ok,'expected rejection');if contains then assert(tostring(err):find(contains,1,true),tostring(err))end end
 '''
 CASES = {
+    'automatic_retry_holds_motion_and_rules_until_consecutive_ready_frames': r'''
+      local c,pump=staged()
+      CORE.CharacterMovement.Velocity=vec(321,0,0);c:save()
+      local s=c:retry()
+      assert(s.retrying and s.busy and s.paused and not s.heldRetry and not s.canStart and not s.canRetry and PAUSED)
+      fail(function()c:retry()end,'already running')
+      fail(function()c:edit()end,'already running')
+      assert(not c:progressRetry() and #CALLS==0)
+      assert(not pump() and PAUSED and CORE.CharacterMovement.Velocity.X==0)
+      LOADING=true
+      for i=1,5 do assert(not pump(.2) and PAUSED and #RULE_ARMS==0 and MANUAL_STARTS==0)end
+      LOADING=false;assert(not pump() and not c:progressRetry())
+      LOADING=true;assert(not pump());LOADING=false
+      assert(not pump() and pump())
+      s=c:snapshot()
+      assert(not s.busy and not s.retrying and not PAUSED and s.retryCount==1 and s.restoreGeneration==1)
+      assert(CORE.CharacterMovement.Velocity.X==321 and MANUAL_STARTS==1 and #RULE_ARMS==1 and RULE_ARMS[1])
+      assert(not pump() and MANUAL_STARTS==1)
+    ''',
+    'staged_retry_waits_for_the_original_striker_mesh_and_animation': r'''
+      local mesh=object('mesh');local anim=object('anim');local asset=object('meshAsset')
+      HOST.pawn.Mesh=mesh
+      function mesh:GetSkeletalMeshAsset()return asset end
+      function mesh:GetAnimInstance()return anim end
+      local c,pump=staged();c:save();c:retry();pump()
+      mesh.alive=false;assert(not pump() and not pump())
+      mesh.alive=true;asset.alive=false;assert(not pump() and not pump())
+      asset.alive=true;anim.alive=false;assert(not pump() and not pump())
+      anim.alive=true;assert(not pump() and pump() and not PAUSED)
+    ''',
+    'slow_resets_split_work_across_frames_and_rearm_once_per_attempt': r'''
+      local c,pump=staged(true);c:save()
+      for n=1,8 do
+        c:retry(true);local passes=0
+        while c.retrying do
+          assert(PAUSED and MANUAL_STARTS==n-1 and passes<20)
+          passes=passes+1;pump(.07)
+        end
+        assert(passes>=8 and not PAUSED and MANUAL_STARTS==n and c:snapshot().retryCount==n)
+      end
+    ''',
+    'held_retries_keep_existing_manual_start_path': r'''
+      local c,pump=staged();c:save()
+      local s=c:retry(false)
+      assert(PAUSED and s.heldRetry and s.canStart and not s.busy and not s.retrying)
+      assert(not pump() and PAUSED and MANUAL_STARTS==0)
+      c:start();assert(not PAUSED and MANUAL_STARTS==1)
+    ''',
+    'retry_timeout_releases_owned_pause_without_launching': r'''
+      local c,pump=staged();c:save();c:retry();pump();LOADING=true
+      fail(function()pump(11)end,'timed out')
+      assert(not PAUSED and not c.busy and not c.retrying and not pump() and MANUAL_STARTS==0 and #RULE_ARMS==0)
+    ''',
+    'travel_during_reset_cancels_pending_work_and_never_arms': r'''
+      local c,pump=staged(true);c:save();c:retry();pump()
+      assert(c:stop('match found') and not PAUSED and not c.busy and not c.retrying)
+      assert(not pump() and MANUAL_STARTS==0 and #RULE_ARMS==0)
+    ''',
+    'automatic_retry_prepares_a_missing_bot_core_before_checking_readiness': r'''
+      local c,pump=staged();PC:PracticeModeDestroyRock_Server();c:save();c:retry()
+      assert(not pump() and PAUSED and valid(GS.CurrentRock))
+      local prepared=GS.CurrentRock
+      assert(prepared.CharacterMovement.Velocity.X==0 and BOT.progression==400)
+      assert(not pump() and pump() and not PAUSED and GS.CurrentRock==prepared)
+      c:retry(false);assert(PAUSED and not valid(GS.CurrentRock))
+    ''',
+    'synchronous_cancellation_during_deferred_rule_arm_stops_before_release': r'''
+      local c,pump=staged();c:save();c:retry();pump();pump()
+      ON_RULES=function()c:invalidate('roster changed')end
+      fail(function()pump()end,'cancelled')
+      assert(not PAUSED and not c.retrying and not c.busy and not pump() and MANUAL_STARTS==0)
+    ''',
+    'new_participant_identity_refuses_restored_launch': r'''
+      local c,pump=staged();c:save();c:retry();pump()
+      BOT.pawn=object('replacement')
+      fail(function()pump()end,'participant changed')
+      assert(not PAUSED and not c.busy and #RULE_ARMS==0)
+    ''',
+    'lost_pause_prevents_work_on_the_next_frame': r'''
+      local c,pump=staged(true);c:save();c:retry();pump();PAUSED=false
+      local count=#CALLS
+      fail(function()pump()end,'pause lost')
+      assert(not c.busy and #CALLS==count and #RULE_ARMS==0)
+    ''',
+    'staged_retry_revalidates_positions_and_rejects_motion_before_rearming': r'''
+      local c,pump=staged();c:save();c:retry();pump();pump()
+      HOST.pawn.location.X=100
+      fail(function()pump()end,'participant moved')
+      assert(not PAUSED and not c.busy and #RULE_ARMS==0)
+    ''',
     'typed_world_collector_rechecks_after_pause_and_after_native_disable': r'''
       local cls=object('/Script/Prometheus.PMPredictedActor')
       local count,spawned=0,nil
@@ -547,13 +649,28 @@ CASES = {
       local s=c:snapshot();assert(PAUSED and s.canRetry and s.canStart and not s.error and #ARENA_CALLS==n)
       c:retry();assert(not PAUSED and CORE.CurrentRockMode==0 and MANUAL_STARTS==2)
     ''',
-    'implicit_start_during_moving_gate_retains_retry_and_indicates_live_goals': r'''
+    'Start restores damaged goals while paused before bots and keeps the same Retry target': r'''
       local c=make();c:edit();MOVING_GATE=true
       fail(function()c:save()end,'Wait for goals');assert(PAUSED)
+      local resets=0
+      ON_ARENA_RESTORE=function(kind)
+        if kind=='goals' then assert(PAUSED and MANUAL_STARTS==resets);resets=resets+1 end
+      end
       c:start();local s=c:snapshot()
-      assert(not PAUSED and s.retryKeepsGoals and not s.retryKeepsHazards and s.canRetry)
-      c:retry();assert(MANUAL_STARTS==2 and c:snapshot().retryKeepsGoals)
+      assert(resets==1 and not PAUSED and not s.retryKeepsGoals and not s.retryKeepsHazards and s.canRetry)
+      c:retry();assert(resets==2 and MANUAL_STARTS==2 and not c:snapshot().retryKeepsGoals)
       MOVING_GATE=false;c:edit();c:save();assert(c:snapshot().canRetry and not c:snapshot().retryKeepsGoals)
+      c:start();assert(resets==2)
+    ''',
+    'refused Start capture never changes a moving goal': r'''
+      local c=make();c:edit();MOVING_GATE=true;REJECT_CAPTURE='hazards'
+      c:start();assert(not PAUSED and MANUAL_STARTS==0 and c:snapshot().startCaptureFailed)
+      assert(not table.concat(ARENA_CALLS,','):find('goals:restore',1,true))
+    ''',
+    'goal reset failure prevents Start dispatch and releases pause': r'''
+      local c=make();c:edit();MOVING_GATE=true;ARENA_FAILURE='goals'
+      fail(function()c:start()end,'arena rejected')
+      assert(not PAUSED and MANUAL_STARTS==0 and not c:snapshot().canRetry)
     ''',
     'overtime_reconciled_before_launch_and_after_respawns_but_not_on_suspend': r'''
       local syncs=0
