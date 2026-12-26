@@ -519,6 +519,21 @@ local function livePicker(world, pc)
         return widget
     end
 end
+-- Practice is a separate Lua mod. Dispatch through the same cooked endpoint
+-- as pointer input, only on the live picker in the initiating session.
+local feedbackCues = {place=3, reset=9, core=10, spawn=11, remove=12}
+local function notifyResult(name,revision)
+    if not state or state.revision~=revision or not feedbackCues[name] then return end
+    local world,pc = currentWorld()
+    local widget = valid(world) and valid(pc) and livePicker(world,pc)
+    if widget and valid(StaticFindObject(WIDGET .. ":OSPlus_UIFeedback")) then
+        widget:OSPlus_UIFeedback(feedbackCues[name])
+    end
+end
+function M.feedback(name,revision)
+    -- Missing audio or an older pak must never reject a completed action.
+    pcall(notifyResult,name,revision)
+end
 local MENU_SHORTCUTS = {
     open_strikers=1, open_awakenings=2, open_players=3,
     open_maps=4, open_bot_studio=6, open_train=7,
@@ -1326,6 +1341,65 @@ local function refreshAvailability(ctx, widget, blocked)
         state.availabilityDisplay = display
     end
 end
+-- The picker owns six pre-bound buttons. Its last three can present the
+-- native role choices without registering new input handlers. '#' cannot
+-- occur in a native mode ID. Only the queue coordinator applies a preference.
+local roleKeys = {"goalie", "flex", "forward"}
+local roleNames = {goalie={"Goalie", "Goleiro"}, flex={"Flex", "Flex"}, forward={"Forward", "Atacante"}}
+local function groupRoleButtons(widget)
+    -- Mount a single, equal-width row above the modes. Reparent only owned
+    -- buttons, preserving their BP delegates, focus, selected and hover styles.
+    -- The picker can outlive a Lua receipt, so check for an existing row first.
+    local tree = widget.WidgetTree
+    if not valid(widget.QueueRow0) then return end
+    local scroll = widget.QueueRow0:GetParent()
+    if not valid(scroll) or not valid(tree) or not same(tree:GetOuter(), widget)
+        or not same(scroll:GetOuter(), tree) or not scroll:IsA(StaticFindObject("/Script/UMG.ScrollBox")) then return end
+    local boxClass = StaticFindObject("/Script/UMG.HorizontalBox")
+    if not valid(boxClass) then return end
+    local first = widget.QueueRow3:GetParent()
+    if valid(first) and first:IsA(boxClass) and same(first:GetParent(), scroll) then return end
+    local buttons = {}
+    for i=0,5 do
+        local button = widget["QueueRow"..i]
+        if not valid(button) or not same(button:GetOuter(), tree) or not same(button:GetParent(), scroll) then return end
+        buttons[i] = button
+    end
+    local strip = StaticConstructObject(boxClass, tree)
+    if not valid(strip) then return end
+    local slot = scroll:AddChild(strip)
+    if not valid(slot) then return end
+    slot:SetPadding({Left=0, Top=0, Right=0, Bottom=12})
+    for i=3,5 do
+        local child = strip:AddChildToHorizontalBox(buttons[i])
+        assert(valid(child), "Role slot unavailable")
+        child:SetSize({Value=1, SizeRule=1}) -- ESlateSizeRule::Fill
+        child:SetPadding({Left=i==3 and 0 or 3, Top=0, Right=i==5 and 0 or 3, Bottom=0})
+        widget["QueueTitle"..i]:SetJustification(1) -- Center
+        widget["QueueDetail"..i]:SetVisibility(1) -- Collapsed
+    end
+    -- AddChild appends on the live ScrollBox. Reapply its authored spacing.
+    for i=0,2 do
+        scroll:AddChild(buttons[i]):SetPadding({Left=0, Top=0, Right=0, Bottom=6})
+    end
+end
+local function readQueueCatalog()
+    local ok, rows, status = pcall(provider.queue.catalog)
+    if ok and type(rows)=="table" and type(status)=="table" then
+        state.queueCatalogProblem = nil
+        return rows, status
+    end
+    -- Mode bindings can disappear while the service still owns a search.
+    -- Clear stale mode buttons, keeping Stop search and its fresh authority.
+    local issue=ok and "Missing mode data" or tostring(rows)
+    if issue~=state.queueCatalogProblem then provider.log("UI queue modes unavailable: "..issue) end
+    state.queueCatalogProblem=issue
+    return {}, provider.queue.snapshot()
+end
+local function roleEditable(status)
+    return provider.queue.setRole ~= nil and status.state==1 and status.can_role==true
+        and roleNames[status.role]~=nil and not status.handoff and not status.recovering
+end
 local function refreshQueue(ctx, widget, blocked)
     if not provider.queue then return end
     local pt = state.language == "pt-BR"
@@ -1336,17 +1410,35 @@ local function refreshQueue(ctx, widget, blocked)
     if action ~= 0 then
         local id, revision = stringValue(widget.QueuePendingId), widget.QueuePendingRevision
         widget.QueuePendingAction, widget.QueuePendingId = 0, ""
-        local ok, problem = pcall(function()
+        local localRow = action==1 and id:sub(1,1)=="#"
+        local ok, result = pcall(function()
             assert(not blocked and ctx.ready and revision == ctx.revision, "Queue action expired")
-            assert(ctx.canQueue == true and provider.queue.snapshot().can_control == true,
+            local current = provider.queue.snapshot()
+            -- A second click may have been queued before the busy redraw.
+            -- It cannot replace the first click's receipt or report failure.
+            if current.busy or current.handoff or current.recovering then return false end
+            if localRow then
+                assert(openQueue, "Queue page closed")
+                if id=="#more" and state.queuePages then
+                    state.queueIndex=(state.queueIndex or 0)%state.queuePages+1
+                    return
+                end
+                local role=id:match("^#role/(%a+)$")
+                assert(roleNames[role] and roleEditable(current), "Role selection unavailable")
+                if role~=current.role then provider.queue.setRole(role) end
+                return
+            end
+            assert(ctx.canQueue == true and current.can_control == true,
                 "Only the party leader can control matchmaking")
             if action == 1 then provider.queue.request(id)
             elseif action == 2 then provider.queue.cancel()
             else error("Unknown queue action") end
         end)
-        state.queueActionError = not ok
-        state.queueReturn = ok and openQueue and {revision=revision,action=action,id=id} or nil
-        if not ok then provider.log("UI queue action unavailable: " .. tostring(problem)) end
+        if not ok or result~=false then
+            state.queueActionError = not ok
+            state.queueReturn = ok and openQueue and not localRow and {revision=revision,action=action,id=id} or nil
+            if not ok then provider.log("UI queue action unavailable: " .. tostring(result)) end
+        end
     end
     -- Reading native rows can also advance matchmaking state or change party
     -- leadership. Project the rows, status and buttons from the same read.
@@ -1358,11 +1450,11 @@ local function refreshQueue(ctx, widget, blocked)
     -- Outside the queue panel the HUD needs no ongoing catalog refresh.
     local modeKey=status.state==2 and table.concat({ctx.revision,tostring(pt),status.queue or ""},"|") or nil
     if not modeKey then state.hudModeKey=nil end
-    local readable=not blocked and not status.handoff and (status.state==1 or status.state==2)
+    local readable=not blocked and not status.handoff and not status.recovering and (status.state==1 or status.state==2)
     if readable and not openQueue and modeKey and not status.busy and ctx.ready and state.hudModeKey~=modeKey then
         state.hudModeKey=modeKey
         local catalog
-        catalog,status=provider.queue.catalog()
+        catalog,status=readQueueCatalog()
         canControl=ctx.canQueue==true and status.can_control==true
         state.queueNames={}
         for _,mode in ipairs(catalog)do state.queueNames[mode.id]=mode.name end
@@ -1370,59 +1462,91 @@ local function refreshQueue(ctx, widget, blocked)
     if readable and openQueue
         and (pageChanged or not state.queueRowsAt or os.time() > state.queueRowsAt or action ~= 0
             or status.state ~= state.queueRowState or status.queue ~= state.queueRowId
-            or canControl ~= state.queueRowControl) then
-        rows, status = provider.queue.catalog()
-        assert(#rows <= 6, "Queue catalog exceeds the display capacity")
+            or canControl ~= state.queueRowControl or state.queueRole ~= status.role
+            or state.queueCanRole ~= status.can_role or state.queueRowBusy ~= status.busy) then
+        rows, status = readQueueCatalog()
         canControl = ctx.canQueue == true and status.can_control == true
     end
-    local currentName = not rows and state.queueNames and state.queueNames[status.queue]
+    local assigned = status.handoff == true or (status.state or 0) >= 3
+    local unavailable = status.recovering or (status.state ~= 1 and status.state ~= 2)
+    if openQueue and not blocked and (assigned or unavailable) then rows={} end
+    if rows then
+        state.queueNames={}
+        for _,mode in ipairs(rows)do state.queueNames[mode.id]=mode.name end
+    end
+    local currentName = state.queueNames and state.queueNames[status.queue]
     local message = status.state == 2 and (currentName and tr("Searching: ", "Buscando: ") .. currentName
         or tr("Searching for a match", "Buscando uma partida"))
         or tr("Ready to find a match", "Pronto para buscar uma partida")
-    local assigned = status.handoff == true or (status.state or 0) >= 3
-    local unavailable = status.state ~= 1 and status.state ~= 2
+    local roles = provider.queue.setRole~=nil
+    local canRole = roleEditable(status)
+    local role = roleNames[status.role]
     if assigned then
         message = tr("Match found", "Partida encontrada")
+    elseif status.recovering then
+        message = tr("Checking queue…", "Verificando fila…")
     elseif unavailable then
         message = tr("Checking matchmaking…", "Verificando a busca…")
+    elseif status.busy and status.pending=="role" then
+        local target=roleNames[status.target]
+        message = target and tr("Selecting ", "Selecionando ")..target[pt and 2 or 1].."…"
+            or tr("Updating role…", "Alterando função…")
     elseif status.busy then
         message = status.pending == "starting" and tr("Starting search…", "Iniciando busca…")
             or tr("Stopping current search…", "Cancelando a busca atual…")
     elseif status.error or state.queueActionError then
         message = tr("The request did not complete. Check your queue and try again.",
             "A solicitação não foi concluída. Confira sua fila e tente novamente.")
+    elseif status.state==1 and state.queueCatalogProblem then
+        message=tr("Game modes temporarily unavailable.", "Modos indisponíveis no momento.")
+    elseif status.state==1 and roles and role then
+        message=tr("Preferred role", "Função preferida")
+    elseif status.state==2 and role then
+        message=message.." · "..role[pt and 2 or 1]
     end
     -- Only rebuild the visible queue page; native bindings are read by the
     -- typed BP getter, and native localized labels remain authoritative.
-    if openQueue and not readable and not blocked then
-        rows={}
-        state.queueRowsAt=nil
-    end
     local rowsChanged = false
     if rows then
-        state.queueNames = {}
+        if roles and not state.roleLayout and not unavailable and not assigned then
+            state.roleLayout=true
+            local ok, why = pcall(groupRoleButtons,widget)
+            if not ok then provider.log("UI queue role layout fallback: "..tostring(why)) end
+        end
+        -- The live catalog has three modes. Keep every additional mode
+        -- reachable if a playlist rotation adds more than the pane can fit.
+        local capacity=roles and 3 or 6
+        local paged=#rows>capacity
+        local perPage=paged and capacity-1 or capacity
+        state.queuePages=paged and math.ceil(#rows/perPage) or nil
+        state.queueIndex=math.min(state.queueIndex or 1,state.queuePages or 1)
+        local offset=(state.queueIndex-1)*perPage
         state.queueRows = state.queueRows or {}
         for i=1,6 do
-            local row = rows[i]
-            if row then state.queueNames[row.id] = row.name end
+            local row = i<=perPage and rows[offset+i] or nil
             local detail = row and (row.locked and row.lock_reason or row.subtitle) or ""
             if row and status.state == 2 and status.queue == row.id then
                 detail = tr("Currently searching", "Busca em andamento")
-                if not assigned and not status.busy and not status.error and not state.queueActionError then
-                    message = tr("Searching: ", "Buscando: ") .. row.name
-                end
             elseif row and status.state == 2 and canControl and not row.locked then
                 detail = tr("Switch to this queue", "Trocar para esta fila")
             end
             local display = {row and row.id or "", row and row.name or "", detail or "",
-                row ~= nil and not row.locked and not row.equipped, row ~= nil and row.equipped == true}
+                row ~= nil and canControl and not row.locked and not row.equipped, row ~= nil and row.equipped == true}
+            if roles and i>3 and not unavailable and not assigned and role then
+                local key=roleKeys[i-3]
+                display={"#role/"..key,roleNames[key][pt and 2 or 1],"",
+                    canRole and key~=status.role, key==status.role}
+            elseif paged and i==capacity then
+                display={"#more",tr("More modes  ›", "Mais modos  ›"),state.queueIndex.." / "..state.queuePages,true,false}
+            end
             if pageChanged or action ~= 0 or displayChanged(state.queueRows[i], display) then
                 widget:OSPlus_SetQueueRow(i-1, table.unpack(display))
                 state.queueRows[i], rowsChanged = display, true
             end
         end
-        state.queueRowsAt = os.time()
+        state.queueRowsAt = not unavailable and not assigned and os.time() or nil
         state.queueRowState, state.queueRowId, state.queueRowControl = status.state, status.queue, canControl
+        state.queueRole,state.queueCanRole,state.queueRowBusy=status.role,status.can_role,status.busy
     end
     if setupUI then
         setupUI.queueModeId=status.queue
@@ -1433,7 +1557,9 @@ local function refreshQueue(ctx, widget, blocked)
     if not canControl and not assigned and not unavailable then
         message=message..tr(" · The party leader controls matchmaking.", " · O líder do grupo controla a fila.")
     end
-    pushQueueState(ctx, widget, canControl, assigned or unavailable or status.busy == true or blocked or not ctx.ready,
+    -- BP has one shared click gate. Guests with personal role access may
+    -- choose a role while idle. Mode buttons and Stop remain leader-only.
+    pushQueueState(ctx, widget, canControl or canRole, assigned or unavailable or status.busy == true or blocked or not ctx.ready,
         not assigned and status.state == 2, pt, message, action ~= 0 or rowsChanged)
     -- Only dismiss the originating queue visit on a matching native receipt.
     -- Switching via idle is not confirmation. Abandon if the player leaves,

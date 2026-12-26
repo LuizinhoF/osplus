@@ -236,7 +236,7 @@ bool HomeHint(FString& Errors)
         G.Chain(E,G.Own(TEXT("OSPlus_NotifyHomeIntent")));
         if(!Check(G,Errors))return false;
     }
-    return Compile(H,Errors)&&Save(H);
+    return Compile(H,Errors)&&PracticeFeedback::Build(H,Errors)&&Save(H);
 }
 
 // Keep the cause visible as the player edits its consequences. The scroll

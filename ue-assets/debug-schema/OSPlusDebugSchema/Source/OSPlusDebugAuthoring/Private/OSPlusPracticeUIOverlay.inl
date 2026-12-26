@@ -209,6 +209,7 @@ UEdGraphPin* OverlayIdle(Graph& G)
 }
 UEdGraphPin* InspectorInteger(Graph& G,int32 Value);
 namespace SequenceDrag { void RowLayout(UWidgetBlueprint* P,UWidgetBlueprint* R); }
+#include "OSPlusPracticeUIFeedback.inl"
 bool SequenceRow(UWidgetBlueprint* P,UWidgetBlueprint* R,FString& Errors)
 {
     auto* T=R->WidgetTree.Get();
@@ -229,6 +230,7 @@ bool SequenceRow(UWidgetBlueprint* P,UWidgetBlueprint* R,FString& Errors)
     if(!FindGraph(R,TEXT("OSPlus_SetSequenceRow")))Declare(R,TEXT("OSPlus_SetSequenceRow"),{{TEXT("Parent"),Obj(UUserWidget::StaticClass())},{TEXT("Index"),Int()},{TEXT("Generation"),Int()},{TEXT("Label"),Str()},{TEXT("Detail"),Str()},{TEXT("Selected"),Bool()},{TEXT("Executing"),Bool()},{TEXT("FontObject"),Obj(UObject::StaticClass())}});
     if(!FindGraph(R,TEXT("OSPlus_SequenceRowProgress")))Declare(R,TEXT("OSPlus_SequenceRowProgress"),{{TEXT("Index"),Int()}});
     if(!FindGraph(R,TEXT("OSPlus_RefreshSequenceRow")))Declare(R,TEXT("OSPlus_RefreshSequenceRow"),{});
+    if(!FindGraph(R,PracticeFeedback::Endpoint))Declare(R,PracticeFeedback::Endpoint,{{TEXT("Cue"),Int()}});
     if(!Compile(R,Errors))return false;
     {
         Graph G(R,Reset(R,TEXT("OSPlus_RefreshSequenceRow")));auto* E=G.Start();
@@ -470,7 +472,10 @@ bool OverlayBindings(UWidgetBlueprint* P,FString& Errors)
         bool Tab=Event->ComponentPropertyName==TEXT("CharacterButton");
         if(!Tab&&Event->ComponentPropertyName!=TEXT("EntryButton"))continue;
         auto* Then=Event->FindPin(UEdGraphSchema_K2::PN_Then);
-        if(Then&&Then->LinkedTo.Num()==1)(Tab?CharacterTab:OpenPersonal)=Cast<UK2Node_CallFunction>(Then->LinkedTo[0]->GetOwningNode());
+        auto* First=PracticeFeedback::FirstCall(Then);
+        if(First && First->FunctionReference.GetMemberName()==PracticeFeedback::Dispatch)
+            First=PracticeFeedback::FirstCall(First->GetThenPin());
+        (Tab?CharacterTab:OpenPersonal)=First;
     }
     if(!OpenPersonal||OpenPersonal->FunctionReference.GetMemberName()!=TEXT("OSPlus_RequestOpen"))
     { Errors+=TEXT("Missing personal picker request binding. ");return false; }
@@ -616,6 +621,7 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::AddPracticeOverlayUI()
     for(const TCHAR* N:{TEXT("MarkerPoint"),TEXT("MarkerFrom")})EnsureState(C,N,Type(UEdGraphSchema_K2::PC_Struct,TBaseStructure<FVector>::Get()));EnsureState(C,TEXT("MarkerKind"),Int());EnsureState(C,TEXT("MarkerStepIndex"),Int());
     auto* Tile=LoadObject<UWidgetBlueprint>(nullptr,TEXT("/Game/Mods/OSPlusPracticeUI/WBP_PracticeTile.WBP_PracticeTile"));
     if(!Tile||!Compile(P,Errors)||!PracticeDockTiles(P,Tile,Errors)||!SequenceRow(P,R,Errors)||!InspectorRow(R,Errors)||!SequenceDrag::Build(P,R,Errors)||!OverlayChoiceItem(C,Errors)||!Compile(C,Errors)||!OverlayFunctions(P,R,C,Errors)||!OverlayBindings(P,Errors)||!InspectorFunctions(P,R,C,Errors)||!InspectorBindings(P,C,Errors)||!PracticeDockGraphs(P,Errors)||!Training::Graphs(P,Errors)||!Access::Graphs(P,Tile,Errors)||!Behavior::Graphs(P,Errors)||!PracticeNav::Graphs(P,Errors)||!PresetCards::Graphs(P,Errors)||!TrialLaunch::Graphs(P,Errors)||!Compile(P,Errors))return TEXT("ERROR overlay graphs: ")+Errors;
+    if(!PracticeFeedback::Build(Tile,Errors)||!PracticeFeedback::Build(R,Errors)||!PracticeFeedback::Build(P,Errors))return TEXT("ERROR Practice feedback: ")+Errors;
     const FString Tested=TestPracticeOverlayUI();if(!Tested.StartsWith(TEXT("PASS")))return Tested;
     if(!Save(P)||!Save(R)||!Save(C)||!Save(Tile))return TEXT("ERROR saving Practice overlay widgets");return TEXT("PASS: floating Practice HUD, shared setup roster and generation-safe sequence editor saved; ")+Tested;
 }
@@ -624,6 +630,10 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::TestPracticeOverlayUI()
 {
     using namespace PracticeBotUI;auto* P=LoadObject<UWidgetBlueprint>(nullptr,TEXT("/Game/Mods/OSPlusPracticeUI/WBP_PracticePicker.WBP_PracticePicker"));auto* R=LoadObject<UWidgetBlueprint>(nullptr,TEXT("/Game/Mods/OSPlusPracticeUI/WBP_PracticeSequenceRow.WBP_PracticeSequenceRow"));
     if(!P||!R||!P->GeneratedClass||!R->GeneratedClass)return TEXT("ERROR overlay assets absent");FString Errors;int32 Passed=0;
+    auto* FeedbackTile=LoadObject<UWidgetBlueprint>(nullptr,TEXT("/Game/Mods/OSPlusPracticeUI/WBP_PracticeTile.WBP_PracticeTile"));
+    auto* FeedbackHome=LoadObject<UWidgetBlueprint>(nullptr,TEXT("/Game/Mods/OSPlusPracticeUI/WBP_PracticeHomeHint.WBP_PracticeHomeHint"));
+    for(auto* WidgetBP:{P,R,FeedbackTile,FeedbackHome})
+        if(!PracticeFeedback::Verify(WidgetBP,Errors))return TEXT("ERROR Practice feedback readback: ")+Errors;
     auto Check=[&](bool Value,const TCHAR* Message){if(Value)++Passed;else Errors+=FString(Message)+TEXT("; ");};
     auto* W=NewObject<UUserWidget>(GetTransientPackage(),P->GeneratedClass);if(!W||!W->Initialize())return TEXT("ERROR overlay fixture initialization");
     auto B=[&](const TCHAR* N,bool V){auto* F=FindFProperty<FBoolProperty>(P->GeneratedClass,N);if(F)F->SetPropertyValue_InContainer(W,V);else Errors+=FString(TEXT("missing bool "))+N;};

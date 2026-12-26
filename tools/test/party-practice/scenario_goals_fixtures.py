@@ -97,7 +97,14 @@ function invoke(p,lib,a,arg,...)
 end
 function deps()
  return {context=function()assert(not CANCELLED,'setup reset cancelled');return WORLD,PC,GM,GS end,valid=valid,findObject=function(p)if p==MISSING then return nil end;for _,o in ipairs(OBJECTS)do if o.name==p then return o end end;return LIB end,
- findAll=function(n)if n=='Terrain_Breakout_Base_C'then return BARRIERS else assert(n=='Terrain_MovingGoalWall_C');return GATES end end,
+ findAll=function(n,w,path)
+   assert(w==WORLD)
+   if n=='Terrain_Breakout_Base_C'then
+     assert(path==root..'Terrain_Breakout_Base.Terrain_Breakout_Base_C');return BARRIERS
+   end
+   assert(n=='Terrain_MovingGoalWall_C' and path==root..'Terrain_MovingGoalWall.Terrain_MovingGoalWall_C')
+   return GATES
+ end,
  invoke=invoke,name=function(s)return {fname=s}end,supportsLinkedFamily=function()return SUPPORTED end}
 end
 function fails(fn,part)local ok,e=pcall(fn);assert(not ok and tostring(e):find(part,1,true),tostring(e))end
@@ -110,6 +117,29 @@ end
 '''
 
 CASES = {
+    'retry validates held phase once per gate and keeps replication notifications': r'''
+      local d=deps();local contexts,reads=0,0
+      local context,invoke=d.context,d.invoke
+      d.context=function()contexts=contexts+1;return context()end
+      d.invoke=function(path,...)
+        if path:find(':K2_GetTimerRemainingTimeHandle',1,true)then reads=reads+1 end
+        return invoke(path,...)
+      end
+      m=module.new(d);s=m:capture();contexts=0
+      m:validate(s,'retry');m:restore(s,true);reads=0;m:start(s)
+      assert(contexts<=51 and reads==2)
+      for _,name in ipairs({'rep:movement','rep:hidden','rep:collision','net','resume'})do
+        local count=0
+        for _,call in ipairs(CALLS)do if call==name then count=count+1 end end
+        assert(count==2,name)
+      end
+    ''',
+    'replication callback cancellation prevents next gate field write': r'''
+      s=m:capture();G1.GameHidden=true
+      function G1:OnRep_IsCurrentlyOpening()CANCELLED=true end
+      fails(function()m:restore(s,true)end,'setup reset cancelled')
+      assert(G1.GameHidden and not table.concat(CALLS,','):find('dirty:12:',1,true))
+    ''',
     'implicit moving gate leaves native goal state untouched': r'''
       G1.IsCurrentlyOpening=true;s=m:capture(true)
       assert(s.keepsLive and not s.requiresStart and #CALLS==0)

@@ -43,7 +43,7 @@ function M.new(d)
     end
     local admittedScope
     local releaseGeneration,nativeOperation=0,nil
-    local function context()
+    local function context(projectScope)
         assert(nativeOperation==nil or nativeOperation==releaseGeneration,"Practice setup reset was cancelled")
         local w,pc,gm,gs,role,revision=d.context()
         assert(role=="host"and valid(w)and live(pc,w)and live(gm,w)and live(gs,w)
@@ -52,18 +52,55 @@ function M.new(d)
             and gm:GetClass():GetFName():ToString()=="GameMode_Practice_C"
             and gs:GetClass():GetFName():ToString()=="GameState_Tutorial_C"
             and valid(w.NetDriver)and not valid(w.NetDriver.ServerConnection),"Only the active Practice host manages setups")
-        local ctx={active=true,role=role,session=revision,world=key(w),party=d.partyKey()}
-        local current={world=ctx.world,pc=key(pc),gm=key(gm),gs=key(gs),driver=key(w.NetDriver),
-            terrain=key(gs.CurrentTerrainData),session=revision,party=ctx.party}
-        if admittedScope then
-            for name,value in pairs(admittedScope)do assert(current[name]==value,"Practice setup session changed during action")end
-        else admittedScope=current end
-        return w,pc,gm,gs,ctx
+        local party=d.partyKey()
+        if not admittedScope then
+            admittedScope={world=key(w),pc=key(pc),gm=key(gm),gs=key(gs),driver=key(w.NetDriver),
+                terrain=key(gs.CurrentTerrainData),session=revision,party=party}
+        else
+            local s=admittedScope
+            assert(s.session==revision and s.party==party and s.world==key(w)and s.pc==key(pc)
+                and s.gm==key(gm)and s.gs==key(gs)and s.driver==key(w.NetDriver)
+                and s.terrain==key(gs.CurrentTerrainData),"Practice setup session changed during action")
+        end
+        -- Most callers only guard a write. The domain and placement UI
+        -- request a detached scope so neither can mutate admission state.
+        return w,pc,gm,gs,projectScope and {active=true,role=role,session=revision,world=admittedScope.world,party=party}
+    end
+    -- UE 5.1 GameplayStatics uses the world's class iterator. FindAllOf
+    -- searches the global object registry, including old streamed worlds.
+    -- Keep inventories fresh across pause, callbacks and release. Never
+    -- retain out-array references or reuse an actor list after a mutation.
+    local function findStatic(path)
+        if d.findStatic then return d.findStatic(path) end
+        return StaticFindObject(path)
+    end
+    local function actorsInWorld(short,w,classPath)
+        local cls=findStatic(classPath)
+        if valid(cls)then
+            local list={}
+            local ok=pcall(function()
+                H.GetGameplayStatics():GetAllActorsOfClass(w,cls,list)
+                for i=1,#list do
+                    local actor=unwrap(list[i])
+                    assert(valid(actor) and actor:IsA(cls))
+                    list[i]=actor
+                end
+            end)
+            if ok then return list end
+        end
+        -- Optional gate classes may be absent. Preserve the existing
+        -- validation if this runtime cannot resolve the typed collector.
+        return FindAllOf(short)or {}
     end
     local native={context=function()local w,pc,gm,gs=context();return w,pc,gm,gs end,
-        valid=d.valid,findAll=FindAllOf,findObject=StaticFindObject,name=H.FindOrAddFName,
+        valid=d.valid,findAll=actorsInWorld,findObject=findStatic,name=H.FindOrAddFName,
         drumPhase=d.drumPhase,
-        invoke=function(p,receiver,...)return StaticFindObject(p)(receiver,...)end}
+        -- Hazard calls already resolve and verify their UFunction. Invoke
+        -- that same function immediately, without a second registry lookup.
+        invoke=function(fn,receiver,...)
+            if type(fn)=="string"then fn=findStatic(fn)end
+            return fn(receiver,...)
+        end}
     local goals,hazards,pause=goalFactory.new(native),hazardFactory.new(native),pauseFactory.new(native)
     local heldCore,heldVelocity,heldArena
     -- Floor coordinates, target and world-unit speed only. Never retain a
@@ -172,7 +209,7 @@ function M.new(d)
         -- PS.PredictedActors is a client-prediction registry, not the host's
         -- creations. Enumerate only at Save/Retry or a new run checkpoint;
         -- no all-Actor sweep, retained wrapper or idle background discovery.
-        local actors=FindAllOf("PMPredictedActor")or {}
+        local actors=actorsInWorld("PMPredictedActor",w,"/Script/Prometheus.PMPredictedActor")
         assert(#actors<=4096,"Too many active projectiles to reset this setup")
         for _,raw in ipairs(actors)do
             local actor=unwrap(raw)
@@ -180,7 +217,8 @@ function M.new(d)
                 local owner=actor:GetOwnerPlayerState()
                 local row=valid(owner)and owners[key(owner)]or nil
                 if row then
-                    assert(valid(actor:GetInstigatorCharacter())and key(actor:GetInstigatorCharacter())==row.pawn,
+                    local instigator=actor:GetInstigatorCharacter()
+                    assert(valid(instigator)and key(instigator)==row.pawn,
                         "A saved participant's creation has an unknown instigator; wait for it to clear")
                     local id=key(actor)
                     if not seen[id]then
@@ -231,12 +269,19 @@ function M.new(d)
         local energy=number(attrs.Energy.CurrentValue,0,1000000,"energy")
         local maxEnergy=number(attrs.MaxEnergy.CurrentValue,0.001,1000000,"maximum energy")
         assert(energy<=maxEnergy+0.01,"Practice energy is outside its normal range")
-        return {token=token,ps=key(ps),controller=key(controller),pawn=key(pawn),character=assert(path(ps.ChosenCharacterData)),
+        local row={token=token,ps=key(ps),controller=key(controller),pawn=key(pawn),character=assert(path(ps.ChosenCharacterData)),
             skin=assert(path(pawn:GetSkinData())),team=integer(ps.AssignedTeam,1,2,"team"),bot=ps:IsABot(),
-            progression=integer(ps:GetCharacterLevel(),0,2147483647,"progression"),trainings=trainings(ps),
-            position=vector(pawn:K2_GetActorLocation()),rotation=rotation(pawn:K2_GetActorRotation()),
-            energy=energy,energyOverride=unwrap(ps.bUseTutorialGlobalEnergyOverride),
-            energyOverrideValue=number(ps.TutorialGlobalEnergyOverride,-1000000,1000000,"energy override")},ps,controller,pawn
+            trainings=trainings(ps),energy=energy,energyOverride=unwrap(ps.bUseTutorialGlobalEnergyOverride),
+            energyOverrideValue=number(ps.TutorialGlobalEnergyOverride,-1000000,1000000,"energy override")}
+        -- resolveSaved rechecks ownership and configuration after native writes.
+        -- Transforms and progression change during those writes. Read them at
+        -- capture, preflight and placement, not at every intermediate guard.
+        if not expected or requireIdle then
+            row.progression=integer(ps:GetCharacterLevel(),0,2147483647,"progression")
+            row.position=vector(pawn:K2_GetActorLocation())
+            row.rotation=rotation(pawn:K2_GetActorRotation())
+        end
+        return row,ps,controller,pawn
     end
     local function sameParticipant(a,b)
         for _,name in ipairs({"token","ps","controller","pawn","character","skin","team","bot","energyOverride","energyOverrideValue"})do
@@ -610,7 +655,7 @@ function M.new(d)
     end
     local lastPause=false
     local self=domain.new({
-        context=function()local _,_,_,_,ctx=context();return ctx end,
+        context=function()local _,_,_,_,ctx=context(true);return ctx end,
         capture=function(markMutation)
             local w,_,gm,gs=context()
             if H.GetGameplayStatics():IsGamePaused(w)then
@@ -657,7 +702,11 @@ function M.new(d)
                 assert(not live(actor,w)or unwrap(actor.bDisabledAndMarkedForDestruction)==true,
                     "A creation did not accept its native reset")
             end
-            assert(#ownedCreations(s,w)==0,"A new creation appeared while resetting; wait for it to finish")
+            -- The post-pause inventory is already definitive if no disable
+            -- callback ran. Keep the second scan after any native dispatch.
+            if #creations>0 then
+                assert(#ownedCreations(s,w)==0,"A new creation appeared while resetting; wait for it to finish")
+            end
             -- Native Core spawning grants progression, so restore exact saved
             -- progression after this request, never before it.
             if s.core.present then
@@ -677,27 +726,29 @@ function M.new(d)
             context()
             local healthIssue,cooldownIssue
             for _,row in ipairs(s.participants)do
+                -- Each resolveSaved begins with context(), including the
+                -- cancellation epoch, then resolves the exact live participant.
                 local ps,_,pawn=resolveSaved(row,true)
                 pawn:Respawn_Multicast(false)
-                context();ps,_,pawn=resolveSaved(row)
+                ps,_,pawn=resolveSaved(row)
                 d.controls():restoreProgression(ps,row.progression)
-                context();ps,_,pawn=resolveSaved(row)
+                ps,_,pawn=resolveSaved(row)
                 if row.bot then
                     if not resetBotCooldowns(row)then cooldownIssue=cooldownIssue or row.token end
                 else
                     ps:PracticeModeClearAllCoolDowns_Server()
                 end
-                context();ps,_,pawn=resolveSaved(row)
+                ps,_,pawn=resolveSaved(row)
                 ps:AddEnergy(row.energy-number(ps.AttributeSet.Energy.CurrentValue,0,1000000,"current energy"))
-                context();ps,_,pawn=resolveSaved(row)
+                ps,_,pawn=resolveSaved(row)
                 assert(math.abs(ps.AttributeSet.Energy.CurrentValue-row.energy)<0.05,"Energy restoration did not finish")
                 local healthy,why=restoreHealth(row,ps,pawn)
                 if not healthy then healthIssue=healthIssue or why end
                 pawn.CharacterMovement:StopMovementImmediately()
-                context();ps,_,pawn=resolveSaved(row)
+                ps,_,pawn=resolveSaved(row)
                 assert(pawn:K2_TeleportTo(nativeVector(row.position),nativeRotation(row.rotation))==true,
                     "Saved player position is blocked; reset stopped")
-                context();ps,_,pawn=resolveSaved(row)
+                ps,_,pawn=resolveSaved(row)
                 assert(near(vector(pawn:K2_GetActorLocation()),row.position,1),"Saved player position was adjusted by collision")
                 pawn:ForceNetUpdate();context();ps:ForceNetUpdate();context()
             end
@@ -847,7 +898,7 @@ function M.new(d)
         return result
     end
     local function placementTarget(token,expected)
-        local w,pc,gm,gs,ctx=context()
+        local w,pc,gm,gs,ctx=context(true)
         local snapshot=self:snapshot(false)
         assert(snapshot.waiting and not snapshot.cleanupPending,"Pause Setup before placing an arena object")
         pause:requireOwned()

@@ -23,9 +23,14 @@ os.getenv=function(name) if name=='LOCALAPPDATA' then return 'fixture' end end
 os.time=function()return epoch+math.floor(NOW/1000)end
 os.date=function()return 'fixture time'end
 print=function()end
-os.execute=function(command)
-    COMMANDS[#COMMANDS+1]={command=command,time=NOW,heartbeat=FILES[CONFIG.HEARTBEAT_FILE]}
-    return true
+os.execute=function()error("unexpected shell launch")end
+package.loadlib=function(path,entry)
+    if path~=[[.\ue4ss\Mods\OSPlus\sidecar\OSPlusLaunch.dll]] then return nil end
+    return function(ok)
+        COMMANDS[#COMMANDS+1]={command=entry,time=NOW,heartbeat=FILES[CONFIG.HEARTBEAT_FILE],
+                               outbox=FILES[CONFIG.OUTBOX_FILE]}
+        return ok
+    end
 end
 io.open=function(path,mode)
     mode=mode or 'r'
@@ -50,8 +55,6 @@ io.open=function(path,mode)
     function handle:close()end
     return handle
 end
-FILES['.\\ue4ss\\Mods\\OSPlus\\sidecar\\OSPlus.exe']='fixture executable'
-FILES['.\\ue4ss\\Mods\\OSPlus\\sidecar\\launch_hidden.vbs']='fixture launcher'
 
 local function register(kind,delay,fn)
     assert(type(delay)=='number' and delay>0 and type(fn)=='function')
@@ -121,9 +124,15 @@ package.preload.update_notification=function()return UPDATE end
 package.preload.localization=function()return {init=method('locale.init'),tick=method('locale.tick')}end
 package.preload.profile=function()return {init=method('profile.init'),tick=method('profile.tick')}end
 package.preload.emote_loadout=function()return {init=method('emotes.init')}end
+package.preload.assets=function()
+    return {initUIAudio=method('audio.init'),prepareUI=function()
+        engine('audio.prepare')
+        return COUNTS['audio.prepare']==13
+    end}
+end
 package.preload.identity=function()return {}end
 package.preload.utils=function()return {}end
-package.preload.log=function()return {ensureDir=function()end,log=function()end}end
+package.preload.log=function()return {log=function()end}end
 
 function receive(message)
     FILES[CONFIG.INBOX_FILE]=(FILES[CONFIG.INBOX_FILE] or '')..JSON.encode(message)..'\n'
@@ -150,17 +159,24 @@ end
 
 
 CASES = {
+    'audio prewarm shares the game scheduler across Home visits until complete': r'''
+        assert(#events('audio.init')==1)
+        advance(1000,true,true);assert(#events('audio.prepare')==0)
+        UPDATE.homeHubActive=true;advance(90,true,true)
+        local before=#events('audio.prepare');assert(before>0 and before<=3)
+        UPDATE.homeHubActive=false;advance(1000,true,true)
+        assert(#events('audio.prepare')==before)
+        UPDATE.homeHubActive=true;advance(CONFIG.HEARTBEAT_INTERVAL_MS,true,true)
+        assert(#events('audio.prepare')==13)
+        assert(#events('chat.probe')>100 and #heartbeatWrites()>1)
+        steady()
+    ''',
     'startup heartbeat is written before the sidecar launch': r'''
         local writes=heartbeatWrites()
         assert(#writes==1 and writes[1].thread=='init')
-        local launched=false
-        for _,command in ipairs(COMMANDS) do
-            if command.command:match('^start ') then
-                launched=true
-                assert(tonumber(command.heartbeat)==os.time(), 'sidecar launched without a fresh lease')
-            end
-        end
-        assert(launched,'fixture must exercise the sidecar launch branch')
+        assert(#COMMANDS==2 and COMMANDS[1].command=='Prepare' and COMMANDS[2].command=='StartSidecar')
+        assert(tonumber(COMMANDS[2].heartbeat)==os.time(), 'sidecar launched without a fresh lease')
+        assert(JSON.decode(COMMANDS[2].outbox).type=='room_leave', 'reused sidecar stayed in previous room')
     ''',
     'chat, presence and update inbox callbacks run on the game scheduler': r'''
         receive({type='chat',sender='Remote',text='olá <hello>',audience='team',targetTeam=1})

@@ -2,10 +2,6 @@ local cfg = require("config")
 
 local M = {}
 
-function M.ensureDir()
-    os.execute('mkdir "' .. cfg.LOG_DIR .. '" 2>nul')
-end
-
 function M.log(msg)
     print("[OSTest] " .. msg .. "\n")
     local f = io.open(cfg.LOG_FILE, "a")

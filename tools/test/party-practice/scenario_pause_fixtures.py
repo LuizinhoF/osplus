@@ -65,6 +65,18 @@ function deps()return {valid=valid,context=function()assert(not NO_CONTEXT,'acti
 function fails(fn,text)local ok,e=pcall(fn);assert(not ok and tostring(e):find(text,1,true),tostring(e))end
 '''
 CASES={
+ 'single reads per level keep local ownership checks across pause callbacks':r'''
+   local reads=0
+   for _,o in ipairs({PC,GS,GM,WS,PS})do
+      function o:GetLevel()reads=reads+1;return LEVEL end
+   end
+   m:acquire();m:requireOwned();m:release()
+   assert(reads<=37 and not PAUSED and not GM.bPauseable)
+   PAUSE_HOOK=function()LP.PlayerController=object('replacement')end
+   fails(function()m:acquire()end,'local controller changed')
+   assert(PAUSED and #CALLS==3)
+   LP.PlayerController=PC;assert(m:stop()and not PAUSED)
+ ''',
  'owned pause and release preserve original flag':"assert(m:acquire());assert(PAUSED and GM.bPauseable and WS.PauserPlayerState==PS);assert(m:requireOwned());assert(m:release());assert(not PAUSED and not GM.bPauseable and not WS.PauserPlayerState)",
  'original enabled pause setting retained':"GM.bPauseable=true;m:acquire();m:release();assert(GM.bPauseable)",
  'acquire is idempotent without extra delegate':"m:acquire();m:acquire();assert(#CALLS==1);m:release();assert(#CALLS==2)",

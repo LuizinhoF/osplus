@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.2 - 2026-12-25
+
+- Choose Goalie, Forward or Flex when starting a search from Free Practice.
+- Fix entering Free Practice while queued and keep the queue timer and
+  cancel action available across map changes and the return to Home.
+- Reduce stutters when retrying setups.
+- Use the game's UI sounds in Practice, shortcut settings and the emote screen.
+- Add a standalone Windows installer with upgrade, repair and uninstall
+  support. Start the background helpers without flashing console windows.
+- Keep the ZIP for Linux, Steam Deck and existing updaters.
+
+[Brazilian Portuguese and English patch notes](docs/releases/0.5.2-patch-notes.md)
+
 ## 0.5.1 - 2026-12-24
 
 - Let Windows and Linux players install OSPlus after a game update changes

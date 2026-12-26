@@ -198,4 +198,8 @@ try {
     [Environment]::CurrentDirectory = $previousProcessDirectory
     Pop-Location
 }
+$oldSidecar = Join-Path $game 'OmegaStrikers/Binaries/Win64/Mods/OSPlus/sidecar/OSPlus.exe'
+Write-Fixture $oldSidecar 'legacy sidecar without its launcher'
+Assert-Throws { & (Join-Path $fixtureRepo 'deploy.ps1') -GamePath $game } 'Lua sync protects an older install missing OSPlusLaunch.dll'
+Assert-Test ((Hash $chat) -eq $originalChatHash) 'blocked sync preserves old scripts'
 Write-Output "PASS $script:checks packaging pipeline checks. Fixtures: $FixtureRoot"

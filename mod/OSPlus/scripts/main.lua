@@ -14,8 +14,8 @@
 local cfg    = require("config")
 local log    = require("log")
 local utils  = require("utils")
+local assets = require("assets")
 -- DISABLED: ping system (dead code, kept for future re-enablement)
--- local assets = require("assets")
 -- local pings  = require("pings")
 -- local wheel  = require("wheel")
 local ipc    = require("ipc")
@@ -62,17 +62,32 @@ end
 -- its own keybinds, UFunction hooks, and native delegates — main.lua just
 -- triggers them once. Engine-global lifecycle (map load, below) is the one
 -- exception, multiplexed here because it crosses features.
--- Truncate log + write header BEFORE module inits; module inits log
--- via append, and a later truncation would wipe their startup output.
-log.ensureDir()
+-- Both mods use the same fixed-purpose launcher. On Windows even a hidden
+-- child started with os.execute gets a cmd.exe parent. Keep this shell-free.
+local function sidecarLauncher()
+    for _,dll in ipairs({[[.\Mods\OSPlus\sidecar\OSPlusLaunch.dll]],
+                         [[.\ue4ss\Mods\OSPlus\sidecar\OSPlusLaunch.dll]]}) do
+        local prepare = package.loadlib(dll, "Prepare")
+        if prepare then
+            -- The launcher returns its sole argument on success, nil on failure.
+            local ready = prepare(true) == true
+            local launch = package.loadlib(dll, "StartSidecar")
+            return launch, ready
+        end
+    end
+end
+local launcherOK, launchSidecar, foldersReady = pcall(sidecarLauncher)
+-- Initialize the log before the modules start appending their startup output.
 local f = io.open(cfg.LOG_FILE, "w")
 if f then
     f:write("=== OSPlus " .. cfg.VERSION .. " ===\n")
     f:write("Started: " .. os.date("%Y-%m-%d %H:%M:%S") .. "\n\n")
     f:close()
 end
+if launcherOK and foldersReady == false then log.log("[SIDECAR] Could not prepare the Practice folder") end
 
 i18n.init()
+assets.initUIAudio()
 chat.init()
 profile.init()
 update_notification.init()
@@ -89,70 +104,21 @@ local emote_loadout = require("emote_loadout"); emote_loadout.init()
 -- local swap_test_a1 = require("swap_test_a1"); swap_test_a1.init()
 
 -- ============================================================================
--- Sidecar auto-launch
--- ============================================================================
-
-local function launchSidecar()
-    -- Kill any leftover sidecar from a previous session
-    os.execute('taskkill /f /im OSPlus.exe >nul 2>&1')
-
-    -- Under Proton/Wine, wscript/VBS is less reliable than launching the
-    -- Windows sidecar exe directly. The sidecar still runs inside the same
-    -- Windows compatibility environment as the game, which keeps
-    -- %LOCALAPPDATA%\OSPlus shared with the Lua IPC files.
-    local runningUnderProton =
-        os.getenv("STEAM_COMPAT_DATA_PATH") ~= nil or
-        os.getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH") ~= nil or
-        os.getenv("WINEPREFIX") ~= nil
-
-    local candidates = {
-        ".\\ue4ss\\Mods\\OSPlus\\sidecar",
-        ".\\Mods\\OSPlus\\sidecar",
-    }
-
-    for _, sidecarDir in ipairs(candidates) do
-        local sidecarExe = sidecarDir .. "\\OSPlus.exe"
-        local vbsLauncher = sidecarDir .. "\\launch_hidden.vbs"
-        local check = io.open(sidecarExe, "r")
-        if check then
-            check:close()
-            -- Prefer wscript+VBS shim so no console window appears.
-            -- The sidecar exe is built from node.exe (console subsystem), so
-            -- launching it directly always allocates a console. wscript.exe
-            -- runs a .vbs silently and the .vbs spawns the exe with window
-            -- state 0 (hidden), inheriting no console.
-            local vbsCheck = io.open(vbsLauncher, "r")
-            if vbsCheck and not runningUnderProton then
-                vbsCheck:close()
-                os.execute('start "" wscript.exe "' .. vbsLauncher .. '" "OSPlus.exe"')
-                log.log("[SIDECAR] Launched (hidden) " .. sidecarExe)
-            else
-                if vbsCheck then vbsCheck:close() end
-                -- Fallback: visible console launch if shim is missing.
-                -- On Proton/Wine this is the preferred path; console-window
-                -- behavior is owned by the compatibility layer rather than by
-                -- native Windows shell UX.
-                os.execute('start "" /D "' .. sidecarDir .. '" "' .. sidecarExe .. '"')
-                if runningUnderProton then
-                    log.log("[SIDECAR] Launched direct for Proton/Wine " .. sidecarExe)
-                else
-                    log.log("[SIDECAR] Launched (visible, no vbs shim) " .. sidecarExe)
-                end
-            end
-            return
-        end
-    end
-
-    log.log("[SIDECAR] Exe not found in any known Mods path, skipping auto-launch")
-end
-
--- ============================================================================
 -- Initialization
 -- ============================================================================
 
 ipc.truncateInbox()
+-- A sidecar surviving a rapid restart may still be in the old match.
+-- A fresh process skips existing outbox entries, including this reset.
+ipc.writeRoomLeave()
 ipc.writeHeartbeat()  -- prime heartbeat before sidecar starts polling
-launchSidecar()
+local started, result = false, nil
+if launcherOK and launchSidecar then started, result = pcall(launchSidecar, true) end
+if started and result then
+    log.log("[SIDECAR] Started or reused OSPlus.exe")
+else
+    log.log("[SIDECAR] Launcher unavailable or failed. Reinstall the complete OSPlus package.")
+end
 
 print("==============================================\n")
 print("[OSPlus] " .. cfg.VERSION .. "\n")
@@ -177,6 +143,7 @@ chat.onMapLoaded()
 update_notification.onMapLoaded()
 
 local tickLoopStarted = false
+local audioPrepared = false
 
 -- Inbox callbacks touch widgets and can synchronously load notification audio.
 -- Keep all engine-facing polling on the game thread, including that dispatch.
@@ -191,6 +158,9 @@ LoopInGameThreadWithDelay(30, function()
     pcall(i18n.tick)
     pcall(profile.tick)
     pcall(ipc.poll)
+    if not audioPrepared and update_notification.homeHubActive then
+        audioPrepared = assets.prepareUI()
+    end
 end)
 
 -- File-only liveness must continue while loading stalls the game thread.

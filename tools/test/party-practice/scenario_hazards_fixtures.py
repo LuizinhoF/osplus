@@ -98,8 +98,16 @@ function invoke(p,lib,a,b,...)
 end
 function deps()
  return {context=function()assert(not FAIL_CONTEXT,'active context unavailable');return WORLD,PC,GM,GS end,valid=valid,
-  findObject=function(p)if p==MISSING then return nil end;return OBJECTS[p]or LIB end,
-  findAll=function(n)local a={};for _,v in ipairs(ACTORS)do if v.scan==n then a[#a+1]=v end end;return a end,invoke=invoke,
+  findObject=function(p)
+   if p==MISSING then return nil end
+   if p:find('/Script/',1,true)==1 and p:find(':',1,true)then return {alive=true,path=p}end
+   return OBJECTS[p]or LIB
+  end,
+  findAll=function(n,w,path)
+    assert(w==WORLD and path==root..n:sub(1,-3)..'.'..n)
+    local a={};for _,v in ipairs(ACTORS)do if v.scan==n then a[#a+1]=v end end;return a
+  end,
+  invoke=function(fn,...)return invoke(assert(fn.path),...)end,
   name=function(s)return {isFName=true,value=s}end,
   drumPhase=function(mode,a,r,p)
    assert(not DRUM_UNAVAILABLE,'Drum phase restoration is unavailable')
@@ -118,6 +126,19 @@ function inky()
 end
 '''
 CASES={
+ 'empty hazard inventories skip all timer APIs and keep pause and streaming checks':r'''
+   for _,map in ipairs({'GTD_AhtenCity','GTD_DigitalWorld'})do
+     ACTORS={};selectMap(map);local d=deps();local lookup=d.findObject
+     d.findObject=function(path)
+       assert(not path:find('Timer',1,true)and not path:find('NetPushModelHelpers',1,true),path)
+       return lookup(path)
+     end
+     m=module.new(d);s=m:capture();m:validate(s);PAUSED=false
+     fails(function()m:restore(s,true)end,'Pause the restored setup')
+     PAUSED=true;m:restore(s,true);m:start(s);assert(#CALLS==0)
+     STREAM.pending=true;fails(function()m:restore(s,true)end,'finish loading');STREAM.pending=false
+   end
+ ''',
  'detached Atlas countdown snapshot':"popAtlas(7);s=m:capture();assert(s.requiresStart);A.CurrentLifeTime=1;advance(2);assert(s.actors[1].state.timers[1].remaining==7)",
  'Atlas phase restores and stays held':"popAtlas(7);s=m:capture();A.Enabled=true;TIMERS[A.RechargeTimerHandle].exists=false;PAUSED=true;m:restore(s,true);assert(not A.Enabled and A.display==7 and timer(A,'ExplodeEventHandler').paused);advance(100);m:start(s);PAUSED=false;advance(2);assert(timer(A,'ExplodeEventHandler').remaining==5)",
  'enabled Atlas cancels attempt cooldown and invalidates handle':"s=m:capture();popAtlas(6);PAUSED=true;m:restore(s,true);assert(A.Enabled and A.RechargeTimerHandle.Handle==0 and A.ExplodeAfterDelayTimerHandle.Handle==0 and not timer(A,'ExplodeEventHandler'))",
@@ -137,7 +158,7 @@ CASES={
  'late cosmetic cleanup never resurrects an expired repaired phase':"s=m:capture();popAtlas(1);PAUSED=true;ON_NOTIFY=function()error('persistent cosmetic failure')end;fails(function()m:restore(s,true)end,'recovery pending');PAUSED=false;timer(A,'ExplodeEventHandler').exists=false;A.Enabled=true;A.CurrentLifeTime=0;A.ServerRechargeTimeRemaining=0;ON_NOTIFY=nil;assert(m:stop());assert(A.Enabled and not timer(A,'ExplodeEventHandler')and A.display==0)",
  'failed dormancy flush cannot defer gameplay fields past clock expiration':"s=m:capture();popAtlas(1);PAUSED=true;local n=0;function A:FlushNetDormancy()n=n+1;if n<=2 then error('flush failed')end end;fails(function()m:restore(s,true)end,'recovery pending');assert(not A.Enabled and timer(A,'ExplodeEventHandler').remaining==1);PAUSED=false;timer(A,'ExplodeEventHandler').exists=false;A.Enabled=true;A.CurrentLifeTime=0;A.ServerRechargeTimeRemaining=0;assert(m:stop());assert(A.Enabled and not timer(A,'ExplodeEventHandler')and A.display==0)",
  'completed recovery actors are not replayed for another actor failure':"B=makeActor('GTV_UnstableAnomaly_RGM','GTV_UnstableAnomaly_C');s=m:capture();popAtlas(6);PAUSED=true;local aNotifications=0;ON_NOTIFY=function(a)if a==B then error('second actor cosmetics')end;aNotifications=aNotifications+1 end;fails(function()m:restore(s,true)end,'recovery pending');local n=aNotifications;local t=timer(A,'ExplodeEventHandler');PAUSED=false;advance(2);assert(not m:stop());assert(aNotifications==n and timer(A,'ExplodeEventHandler')==t and t.remaining==4);ON_NOTIFY=nil;assert(m:stop());assert(timer(A,'ExplodeEventHandler')==t and t.remaining==4)",
- 'later failed clock cleanup never recreates earlier repaired clock':"night();A.Enabled=false;A.RechargeTimeHandler=add(A,'ResetSpeedGate',4);add(A,'Set RTPC',3);s=m:capture();advance(1);local d=deps();local original=d.invoke;local broken=true;d.invoke=function(p,lib,a,b,...)if broken and p:find(':K2_SetTimer',1,true)and b=='Set RTPC'then error('second timer unavailable')end;return original(p,lib,a,b,...)end;m=module.new(d);PAUSED=true;fails(function()m:restore(s,true)end,'recovery pending');local t=timer(A,'ResetSpeedGate');assert(t.remaining==3);PAUSED=false;advance(1);broken=false;assert(m:stop());assert(timer(A,'ResetSpeedGate')==t and t.remaining==2 and timer(A,'Set RTPC').remaining==2)",
+ 'later failed clock cleanup never recreates earlier repaired clock':"night();A.Enabled=false;A.RechargeTimeHandler=add(A,'ResetSpeedGate',4);add(A,'Set RTPC',3);s=m:capture();advance(1);local d=deps();local original=d.invoke;local broken=true;d.invoke=function(fn,lib,a,b,...)if broken and fn.path:find(':K2_SetTimer',1,true)and b=='Set RTPC'then error('second timer unavailable')end;return original(fn,lib,a,b,...)end;m=module.new(d);PAUSED=true;fails(function()m:restore(s,true)end,'recovery pending');local t=timer(A,'ResetSpeedGate');assert(t.remaining==3);PAUSED=false;advance(1);broken=false;assert(m:stop());assert(timer(A,'ResetSpeedGate')==t and t.remaining==2 and timer(A,'Set RTPC').remaining==2)",
  'later actor failure rolls back earlier actors too':"s=m:capture();B=makeActor('GTV_UnstableAnomaly_RGM','GTV_UnstableAnomaly_C');s=m:capture();popAtlas(4);PAUSED=true;ON_NOTIFY=function(a)if a==B then ON_NOTIFY=nil;error('later actor failed')end end;fails(function()m:restore(s,true)end,'later actor');assert(not A.Enabled and timer(A,'ExplodeEventHandler').remaining==4 and B.Enabled)",
  'failed retry of held phase retains previous pause ownership for cleanup':"popAtlas(7);s=m:capture();PAUSED=true;m:restore(s,true);ON_NOTIFY=function()ON_NOTIFY=nil;error('held retry failed')end;fails(function()m:restore(s,true)end,'held retry');assert(timer(A,'ExplodeEventHandler').paused);assert(m:stop());assert(not timer(A,'ExplodeEventHandler').paused)",
  'restore requires global pause before writes':"s=m:capture();fails(function()m:restore(s,true)end,'Pause the restored');assert(#CALLS==0)",

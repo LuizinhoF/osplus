@@ -1,4 +1,4 @@
--- Development-only core initialization and mode cosmetics. No work on require.
+-- Core initialization and mode cosmetics. No work on require.
 -- Synchronous game-thread API:
 --   start(getContext) / refreshCurrentCore() -> ok, errorOrNil
 --     Provider returns admitted world, PC, GM, GS, retaining primitive session
@@ -49,11 +49,10 @@ local session, cleanup, last = nil, nil, {}
 local hookAttempted, hookReady, busy, epoch = false, false, false, 0
 local failedWorld, failedController, lastInitialization = nil, nil, nil
 
-local function log(message)
-    local line = "[LocalPracticeCorePresentation " .. os.date("%H:%M:%S") .. "] " .. message .. "\n"
-    print(line)
-    local trace = io.open("F:/SteamLibrary/steamapps/common/OmegaStrikers/OmegaStrikers/Binaries/Win64/Mods/OmegaStrikersExplorer/local-practice.log", "a")
-    if trace then trace:write(line) trace:close() end
+local function log(message, warning)
+    if warning or not adapterContext then
+        print("[LocalPracticeCorePresentation " .. os.date("%H:%M:%S") .. "] " .. message .. "\n")
+    end
 end
 local function valid(object) return object ~= nil and object:IsValid() end
 local function class(object) return valid(object) and object:GetClass():GetFName():ToString() or "none" end
@@ -136,7 +135,7 @@ local function stopLoop(s)
         assert(engineValid(world), "Current world unavailable for owned loop Stop")
         if not matches(world, s.world, s.worldName) then
             s.cleanupSkippedWorld = true
-            log("epoch=" .. s.epoch .. " owned_loop_stop_skipped=world_changed; engine cleanup unverified")
+            log("epoch=" .. s.epoch .. " owned_loop_stop_skipped=world_changed; engine cleanup unverified", true)
             s.loopId = nil
             return
         end
@@ -153,7 +152,7 @@ local function stopLoop(s)
         log("epoch=" .. s.epoch .. " owned_loop_stop_returned")
     end)
     s.stopError = not ok and tostring(err) or nil
-    if not ok then log("epoch=" .. s.epoch .. " owned_loop_stop_error=" .. tostring(err)) end
+    if not ok then log("epoch=" .. s.epoch .. " owned_loop_stop_error=" .. tostring(err), true) end
     return ok, not ok and tostring(err) or nil
 end
 function M.stop(reason)
@@ -164,7 +163,7 @@ function M.stop(reason)
     local ok, err = stopLoop(s)
     if not ok then cleanup = s end -- only primitive IDs/state remain
     last = summary(s)
-    log("epoch=" .. s.epoch .. " stopped=" .. tostring(ok) .. " reason=" .. tostring(reason or "requested"))
+    log("epoch=" .. s.epoch .. " stopped=" .. tostring(ok) .. " reason=" .. tostring(reason or "requested"), not ok or s.failed)
     return ok, err
 end
 function M.onCoreEnded(address, name)
@@ -204,12 +203,12 @@ local function startLoop(s, core, engineValid)
             log("epoch=" .. s.epoch .. " authored_loop_returned id=" .. id .. "; audibility unverified")
         else
             s.audioError = "Authored loop returned zero or unknown playing ID: " .. tostring(id)
-            log("epoch=" .. s.epoch .. " " .. s.audioError .. "; continuing visual presentation")
+            log("epoch=" .. s.epoch .. " " .. s.audioError .. "; continuing visual presentation", true)
         end
     end)
     if not ok then
         s.audioError = tostring(err)
-        log("epoch=" .. s.epoch .. " loop_start_error=" .. s.audioError .. "; continuing visual presentation")
+        log("epoch=" .. s.epoch .. " loop_start_error=" .. s.audioError .. "; continuing visual presentation", true)
     end
 end
 local function applyMode(s, core, reason)

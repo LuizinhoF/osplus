@@ -262,6 +262,22 @@ CASES = {
       prepareFriends();HUD=object('OtherHUD',object('OtherClass'))
       assert(not M.inputBlocked(WORLD,PC) and TOP_READS==0)
     ''',
+    'feedback needs the current picker and revision and tolerates an old cook or failed callback': '''
+      prepareTick()
+      local calls={}
+      function PICKER:OSPlus_UIFeedback(cue)calls[#calls+1]=cue end
+      M.feedback('core',1)
+      local fn=object('/Game/Mods/OSPlusPracticeUI/WBP_PracticePicker.WBP_PracticePicker_C:OSPlus_UIFeedback')
+      M.feedback('core',2);M.feedback('unknown',1)
+      assert(#calls==0)
+      for _,name in ipairs({'place','reset','core','spawn','remove'})do M.feedback(name,1) end
+      assert(table.concat(calls,',')=='3,9,10,11,12')
+      function PICKER:OSPlus_UIFeedback()error('audio unavailable') end
+      M.feedback('core',1)
+      setUp(TICK,'livePicker',function()return nil end)
+      M.feedback('spawn',1)
+      assert(#calls==5 and not M.takeIntent())
+    ''',
     'intent hook coalesces notifications, registers once and never reads the UObject': '''
       prepareTick()
       local listen=upvalue(upvalue(TICK,'mount'),'listenForIntents')

@@ -503,6 +503,7 @@ bool SettingsGraph(UWidgetBlueprint* BP,FString& Errors)
     Declare(BP,TEXT("OSPlus_SetClearState"),{{TEXT("Target"),Obj(UWidget::StaticClass())},{TEXT("HasBinding"),Bool()}});
     Declare(BP,TEXT("OSPlus_RefreshKeyText"),{{TEXT("Selector"),Obj(UInputKeySelector::StaticClass())},{TEXT("Display"),Obj(UTextBlock::StaticClass())}});
     Declare(BP,TEXT("OSPlus_AcceptBinding"),{{TEXT("ActionIndex"),Int()},{TEXT("Selector"),Obj(UInputKeySelector::StaticClass())},{TEXT("Display"),Obj(UTextBlock::StaticClass())},{TEXT("SelectedChord"),Chord()}});
+    Declare(BP,TEXT("OSPlus_UIFeedback"),{{TEXT("Cue"),Int()}});
     if(!Compile(BP,Errors)) return false;
     {
         Graph G(BP,FindGraph(BP,TEXT("OSPlus_RefreshKeyText")));auto* E=G.Guard(G.Start(),G.Valid(G.In(TEXT("Selector"))));E=G.Guard(E,G.Valid(G.In(TEXT("Display"))));
@@ -532,7 +533,7 @@ bool SettingsGraph(UWidgetBlueprint* BP,FString& Errors)
         }
         G.End(G.Set(E,TEXT("SettingBindings"),nullptr,TEXT("false"))); if(!Check(G,Errors)) return false;
     }
-    for(auto* Fn:{TEXT("OSPlus_BindingRequested"),TEXT("OSPlus_BindingCapture")}) { Graph G(BP,FindGraph(BP,Fn)); G.End(G.Start()); }
+    for(auto* Fn:{TEXT("OSPlus_BindingRequested"),TEXT("OSPlus_BindingCapture"),TEXT("OSPlus_UIFeedback")}) { Graph G(BP,FindGraph(BP,Fn)); G.End(G.Start()); }
     {
         // UInputKeySelector resolves on key-up. Preserve the complete chord
         // seen at the first non-modifier key-down, including when a modifier
@@ -635,8 +636,20 @@ bool SettingsGraph(UWidgetBlueprint* BP,FString& Errors)
         auto* Changed=Bound(G,KeyNames[I],TEXT("OnKeySelected"));auto* Accept=G.Own(TEXT("OSPlus_AcceptBinding"));G.Lit(Accept,TEXT("ActionIndex"),*FString::FromInt(I+1));G.Link(G.Get(KeyNames[I]),G.Pin(Accept,TEXT("Selector")));G.Link(G.Get(*FString::Printf(TEXT("KeyText%d"),I+1)),G.Pin(Accept,TEXT("Display")));G.Link(G.Pin(Changed,TEXT("SelectedKey")),G.Pin(Accept,TEXT("SelectedChord")));G.Chain(RefreshKeyText(G,G.Pin(Changed,UEdGraphSchema_K2::PN_Then),I),Accept);
         auto* Capture=Bound(G,KeyNames[I],TEXT("OnIsSelectingKeyChanged")); auto* Selecting=G.Call(UInputKeySelector::StaticClass(),TEXT("GetIsSelectingKey"),G.Get(KeyNames[I]));
         auto* CaptureState=G.Branch(RefreshKeyText(G,G.Pin(Capture,UEdGraphSchema_K2::PN_Then),I),Selecting->GetReturnValuePin());auto* Begin=G.Set(CaptureState->GetThenPin(),TEXT("CaptureActionIndex"),nullptr,*FString::FromInt(I+1));Begin=G.Set(Begin,TEXT("PendingChordValid"),nullptr,TEXT("false"));auto* End=G.Set(CaptureState->GetElsePin(),TEXT("CaptureActionIndex"),nullptr,TEXT("0"));
+        // React only to entering capture, never to a refreshed key display,
+        // a cancelled chord or the programmatic update after a successful bind.
+        auto* SelectCue=G.Own(TEXT("OSPlus_UIFeedback"));G.Lit(SelectCue,TEXT("Cue"),TEXT("3"));
+        Begin=G.Chain(Begin,SelectCue);
         auto* CaptureNotify=G.Own(TEXT("OSPlus_BindingCapture")); G.Lit(CaptureNotify,TEXT("ActionIndex"),*FString::FromInt(I+1)); G.Link(Selecting->GetReturnValuePin(),G.Pin(CaptureNotify,TEXT("Selecting")));G.Chain(Begin,CaptureNotify);G.Chain(End,CaptureNotify);
-        auto* Clear=Bound(G,*FString::Printf(TEXT("Clear%d"),I+1),TEXT("OnClicked")); auto* ClearNotify=G.Own(TEXT("OSPlus_BindingRequested")); G.Lit(ClearNotify,TEXT("ActionIndex"),*FString::FromInt(I+1)); G.Chain(G.Pin(Clear,UEdGraphSchema_K2::PN_Then),ClearNotify);
+        const FString ClearName=FString::Printf(TEXT("Clear%d"),I+1);
+        auto* Hover=Bound(G,*ClearName,TEXT("OnHovered"));
+        auto* HoverCue=G.Own(TEXT("OSPlus_UIFeedback"));G.Lit(HoverCue,TEXT("Cue"),TEXT("1"));
+        auto* Enabled=G.Call(UWidget::StaticClass(),TEXT("GetIsEnabled"),G.Get(*ClearName));
+        G.Chain(G.Guard(G.Pin(Hover,UEdGraphSchema_K2::PN_Then),Enabled->GetReturnValuePin()),HoverCue);
+        auto* Clear=Bound(G,*ClearName,TEXT("OnClicked"));
+        auto* ClearCue=G.Own(TEXT("OSPlus_UIFeedback"));G.Lit(ClearCue,TEXT("Cue"),TEXT("2"));
+        auto* ClearNotify=G.Own(TEXT("OSPlus_BindingRequested"));G.Lit(ClearNotify,TEXT("ActionIndex"),*FString::FromInt(I+1));
+        G.Chain(G.Chain(G.Pin(Clear,UEdGraphSchema_K2::PN_Then),ClearCue),ClearNotify);
     }
     FGraphNodeCreator<UK2Node_Event> DestructCreator(*Events);auto* Destruct=DestructCreator.CreateNode();Destruct->EventReference.SetExternalMember(TEXT("Destruct"),UUserWidget::StaticClass());Destruct->bOverrideFunction=true;DestructCreator.Finalize();
     G.Set(G.Set(G.Pin(Destruct,UEdGraphSchema_K2::PN_Then),TEXT("CaptureActionIndex"),nullptr,TEXT("0")),TEXT("PendingChordValid"),nullptr,TEXT("false"));
@@ -703,7 +716,7 @@ FString UOSPlusPracticeHotkeysAuthoringLibrary::UpgradePracticeHotkeySettings()
     auto* UI=LoadObject<UWidgetBlueprint>(nullptr,*(FString(Root)+TEXT("WBP_PracticeHotkeySettings.WBP_PracticeHotkeySettings")));
     if(!UI||!UI->WidgetTree)return TEXT("ERROR: existing shortcut settings unavailable");
     auto* Revision=UI->GeneratedClass?FindFProperty<FIntProperty>(UI->GeneratedClass,TEXT("SettingsStyleRevision")):nullptr;
-    if(Revision&&Revision->GetPropertyValue_InContainer(UI->GeneratedClass->GetDefaultObject())==4&&UI->WidgetTree->FindWidget(KeyNames[UE_ARRAY_COUNT(KeyNames)-1]))return TestPracticeHotkeys();
+    if(Revision&&Revision->GetPropertyValue_InContainer(UI->GeneratedClass->GetDefaultObject())==4&&UI->WidgetTree->FindWidget(KeyNames[UE_ARRAY_COUNT(KeyNames)-1])&&FindGraph(UI,TEXT("OSPlus_UIFeedback")))return TestPracticeHotkeys();
     // The settings rebuild only replaces our owned presentation and graphs.
     const auto Functions=UI->FunctionGraphs;for(const auto& G:Functions)FBlueprintEditorUtils::RemoveGraph(UI,G.Get());
     const auto Events=UI->UbergraphPages;for(const auto& G:Events)FBlueprintEditorUtils::RemoveGraph(UI,G.Get());
@@ -720,6 +733,8 @@ FString UOSPlusPracticeHotkeysAuthoringLibrary::TestPracticeHotkeys()
     auto* Actor=LoadObject<UBlueprint>(nullptr,*(FString(Root)+TEXT("BP_PracticeHotkeyInput.BP_PracticeHotkeyInput")));
     auto* UI=LoadObject<UWidgetBlueprint>(nullptr,*(FString(Root)+TEXT("WBP_PracticeHotkeySettings.WBP_PracticeHotkeySettings")));
     if(!Actor || !UI || !Actor->GeneratedClass || !UI->GeneratedClass || Actor->Status==BS_Error || UI->Status==BS_Error) return TEXT("ERROR: saved hotkey classes unavailable");
+    auto* FeedbackFn=UI->GeneratedClass->FindFunctionByName(TEXT("OSPlus_UIFeedback"));
+    if(!FeedbackFn||!FindFProperty<FIntProperty>(FeedbackFn,TEXT("Cue")))return TEXT("ERROR: missing shortcut feedback function");
     auto* Defaults=Actor->GeneratedClass->GetDefaultObject<AActor>();
     if(Actor->ParentClass!=AActor::StaticClass() || UI->ParentClass!=UUserWidget::StaticClass() || Defaults->GetIsReplicated() || Defaults->PrimaryActorTick.bCanEverTick || Defaults->AutoReceiveInput!=EAutoReceiveInput::Disabled) return TEXT("ERROR: runtime parent, replication, tick or auto-input contract differs");
     int32 Bindings=0;

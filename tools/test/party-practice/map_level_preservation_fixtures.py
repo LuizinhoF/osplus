@@ -23,7 +23,8 @@ BASE = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.As
 def between(start, end):
     return source[source.index(start):source.index(end, source.index(start))]
 
-CHUNK = (between('local function botRuleSpec(', 'function M.readContentRotation(')
+CHUNK = (between('function M.queueChanging()', 'function M.requireSetupReleased()')
+         + between('local function botRuleSpec(', 'function M.readContentRotation(')
          + between('function M.progressBotTransition(', 'function M.progressBotSelection(')
          + between('local function mapCharacterProgression(', 'local function mapPlayerControllers(')
          + between('function M.chooseMap(', 'progressFullMap = function()')

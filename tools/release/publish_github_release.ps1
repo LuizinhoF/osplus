@@ -5,6 +5,7 @@ param(
     [switch]$SkipBuild,
     [string]$ArchivePath,
     [ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ArchiveSha256,
+    [ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SetupSha256,
     [switch]$Draft,
     [switch]$Prerelease,
     [switch]$AllowNonMain,
@@ -98,6 +99,27 @@ if (-not $SkipBuild) {
     }
 }
 
+$setupName = 'OSPlus-Setup.exe'
+$setupPath = Join-Path ([IO.Path]::GetDirectoryName($zipPath)) $setupName
+$withSetup = [version]$version -ge [version]'0.5.2'
+if ($withSetup) {
+    if (!(Test-Path -LiteralPath $setupPath -PathType Leaf)) { throw "Missing $setupName" }
+    if ($SkipBuild -and !$SetupSha256) { throw "Supply the reviewed -SetupSha256 for $setupName." }
+    if ($SetupSha256 -and (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash -ne $SetupSha256) {
+        throw 'Windows Setup differs from the reviewed candidate.'
+    }
+    # Verify the embedded ZIP without starting the installer.
+    $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($setupPath))
+    $stream = $assembly.GetManifestResourceStream('OSPlus.zip')
+    if (!$stream) { throw "Missing embedded OSPlus.zip in $setupName" }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $embedded = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+    finally { $sha.Dispose(); $stream.Dispose() }
+    if ($embedded -cne (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash) {
+        throw 'The standalone setup contains a different OSPlus.zip.'
+    }
+}
+
 if (-not (Test-Path $zipPath)) {
     throw "Release zip not found: $zipPath"
 }
@@ -106,13 +128,30 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
 try {
     if ([version]$version -ge [version]'0.5.0') {
-        foreach ($name in 'install.bat','install.sh','practice.ps1','practice.py','practice/SHA256SUMS',
-                          'practice/bundle-manifest.json','practice/mod/Scripts/main.lua',
-                          'practice/mod/native/party_practice_transport.exe','mod/sidecar/OSPlus.exe',
-                          'mod/OSPlus.pak','practice/pak/OSPlusPracticeUI.pak') {
+        $required = @('install.bat','install.sh','practice.ps1','practice.py','practice/SHA256SUMS',
+                      'practice/bundle-manifest.json','practice/mod/Scripts/main.lua',
+                      'practice/mod/native/party_practice_transport.exe','mod/sidecar/OSPlus.exe',
+                      'mod/OSPlus.pak','practice/pak/OSPlusPracticeUI.pak')
+        if ([version]$version -ge [version]'0.5.2') {
+            $required += 'OSPlus Setup.exe','mod/sidecar/OSPlusLaunch.dll','launch.sha256'
+        }
+        foreach ($name in $required) {
             if (-not $archive.GetEntry($name) -or $archive.GetEntry($name).Length -eq 0) {
                 throw "Incomplete release archive. Missing or empty $name."
             }
+        }
+        if ([version]$version -ge [version]'0.5.2') {
+            if ($archive.GetEntry('launch.sha256').Length -notin 65,66) { throw 'Malformed release launcher checksum.' }
+            $dll = $archive.GetEntry('mod/sidecar/OSPlusLaunch.dll').Open()
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $digest = [BitConverter]::ToString($sha.ComputeHash($dll)).Replace('-','').ToLowerInvariant() }
+            finally { $sha.Dispose(); $dll.Dispose() }
+            $reader = [IO.StreamReader]::new($archive.GetEntry('launch.sha256').Open(),[Text.Encoding]::ASCII,$false)
+            try {
+                if ($reader.ReadToEnd() -cnotmatch ("\A" + $digest + "\r?\n\z")) {
+                    throw 'Release launcher checksum mismatch.'
+                }
+            } finally { $reader.Dispose() }
         }
     }
     $versionEntry = $archive.GetEntry("version.json")
@@ -196,6 +235,9 @@ function Upload-ReleaseAsset {
 }
 
 Upload-ReleaseAsset -Path $zipPath -Name $assetName -ContentType "application/zip"
+if ($withSetup) {
+    Upload-ReleaseAsset -Path $setupPath -Name $setupName -ContentType "application/octet-stream"
+}
 Remove-ExistingReleaseAsset -Name "version.json"
 
 Write-Ok "Release published: $($release.html_url)"

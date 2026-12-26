@@ -33,18 +33,19 @@ FREE PRACTICE
 INSTALL - WINDOWS
 -----------------
 
-  1. Extract this zip somewhere (e.g. your Desktop)
-  2. Double-click install.bat
-  3. Done!
+  1. Open OSPlus-Setup.exe from the release page. If you downloaded
+     OSPlus.zip instead, extract it and open OSPlus Setup.exe inside.
+  2. Check the detected Omega Strikers folder. If needed, browse to
+     the OmegaStrikers folder in your Steam library.
+  3. Choose Install or Update. Keep Setup for later removal.
 
-The installer auto-detects your Steam install of Omega Strikers and
-deploys everything you need (UE4SS + the mod). If auto-detection fails,
-it'll ask you to paste your game path.
-
-This build supports a fresh install or an update from the official
-OSPlus 0.4.1 or 0.5.0 package. If the installer reports a file conflict, keep
-the message. Restore modified files from the original package before
-retrying. Use the matching uninstaller for older builds.
+If Setup finds older OSPlus files or conflicting Free Practice packages,
+it may ask you to review them together.
+Choose "Back up & install" to keep a copy in the game's OSPlus-backups
+folder and continue. Choose Back to leave the files unchanged.
+You don't need to install 0.4.1 first. On Linux or Steam Deck, confirm
+the backup in the terminal. This is separate from private Practice
+builds, which still need their own uninstaller.
 
 
 INSTALL - LINUX / STEAM DECK
@@ -119,8 +120,7 @@ TROUBLESHOOTING
 ---------------
 
 Chat not appearing?
-  - Re-run install.bat or bash install.sh (make sure it says
-    "Installation complete!")
+  - Close the game and use Reinstall in Setup or run bash install.sh.
   - On Linux/Steam Deck, confirm the launch option is set:
       WINEDLLOVERRIDES="dwmapi=n,b" %command%
   - Check that OSPlus is listed in:
@@ -146,7 +146,8 @@ UNINSTALL
 
 Windows:
 
-  Double-click uninstall.bat
+  Open Setup again and choose Uninstall. Leave both boxes unchecked
+  to keep shared UE4SS files and local data.
 
 Linux / Steam Deck:
 
@@ -171,11 +172,9 @@ When the game detects a newer stable release, it plays one quiet cue and shows
 a compact notice in the Home Hub. The notice is informational only: it never
 blocks play, downloads files, closes the game, or installs the update for you.
 
-To update from an extracted OSPlus package:
-
 Windows:
 
-  Double-click update.bat
+  Download the latest OSPlus-Setup.exe and choose Update.
 
 Linux / Steam Deck:
 
@@ -183,9 +182,9 @@ Linux / Steam Deck:
 
     bash update.sh
 
-The updater downloads the latest OSPlus.zip from GitHub Releases and runs the
-normal installer again. Close the game before updating. Keep a copy of
-this package for removal.
+The update scripts (update.sh and the older Windows update.bat) download
+OSPlus.zip from GitHub Releases and run the installer. Close the game
+before updating. Keep a copy of the new package for removal.
 
 
 CREDITS

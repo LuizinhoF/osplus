@@ -23,9 +23,9 @@ function M.new(d)
         local o=d.findObject(r.path);assert(same(o,r),"Practice pause scope changed")
         return o
     end
-    local function actor(o,w)
-        assert(valid(o)and not o:IsActorBeingDestroyed()and valid(o:GetLevel())
-            and same(o:GetLevel().OwningWorld,identify(w)),"Practice pause actor left its world")
+    local function actor(o,world)
+        local level=valid(o)and not o:IsActorBeingDestroyed()and o:GetLevel()
+        assert(level and valid(level)and same(level.OwningWorld,world),"Practice pause actor left its world")
     end
     local function library()
         local lib=d.findObject(GAMEPLAY);assert(valid(lib),"Practice pause library unavailable");return lib
@@ -40,18 +40,21 @@ function M.new(d)
     local function paused(w)
         local value=gp("IsGamePaused",w);assert(type(value)=="boolean","Practice pause state is unreadable");return value
     end
-    local function settings(w)
-        local ws=d.invoke(WORLD_SETTINGS,w);actor(ws,w);return ws
+    local function settings(w,world)
+        local ws=d.invoke(WORLD_SETTINGS,w);actor(ws,world);return ws
     end
-    local function checkObjects(w,pc,gm,gs,driver,ws,player,ps)
-        for _,a in ipairs({pc,gm,gs,ws,ps})do actor(a,w)end
+    -- These scalar identities were just captured or verified by resolve().
+    -- Compare every live relationship against them without rebuilding the
+    -- same full paths repeatedly. Native references remain call-local.
+    local function checkObjects(w,pc,gm,gs,driver,ws,player,ps,s)
+        for _,a in ipairs({pc,gm,gs,ws,ps})do actor(a,s.world)end
         assert(pc:HasAuthority()and gm:HasAuthority()and gs:HasAuthority()and pc:IsLocalController()
-            and valid(driver)and same(w.NetDriver,identify(driver))and not valid(driver.ServerConnection)
-            and same(w.GameState,identify(gs))and same(gp("GetGameMode",w),identify(gm)),"Practice pause authority changed")
-        assert(valid(player)and same(pc.Player,identify(player))and same(player.PlayerController,identify(pc))
-            and same(pc.PlayerState,identify(ps))and same(ps:GetOwner(),identify(pc))
-            and same(gp("GetPlayerController",w,0),identify(pc)),"Practice pause local controller changed")
-        assert(same(settings(w),identify(ws)),"Practice pause world settings changed")
+            and valid(driver)and same(w.NetDriver,s.driver)and not valid(driver.ServerConnection)
+            and same(w.GameState,s.gs)and same(gp("GetGameMode",w),s.gm),"Practice pause authority changed")
+        assert(valid(player)and same(pc.Player,s.player)and same(player.PlayerController,s.pc)
+            and same(pc.PlayerState,s.ps)and same(ps:GetOwner(),s.pc)
+            and same(gp("GetPlayerController",w,0),s.pc),"Practice pause local controller changed")
+        assert(same(settings(w,s.world),s.ws),"Practice pause world settings changed")
         -- Reading the reflected property must work before enabling native pause.
         local owner=ws.PauserPlayerState
         assert(type(gm.bPauseable)=="boolean","Practice pause setting is unreadable")
@@ -61,7 +64,7 @@ function M.new(d)
         assert(receipt,"No saved setup pause is owned")
         local w,pc,gm,gs=resolve(receipt.world),resolve(receipt.pc),resolve(receipt.gm),resolve(receipt.gs)
         local driver,ws,player,ps=resolve(receipt.driver),resolve(receipt.ws),resolve(receipt.player),resolve(receipt.ps)
-        local owner=checkObjects(w,pc,gm,gs,driver,ws,player,ps)
+        local owner=checkObjects(w,pc,gm,gs,driver,ws,player,ps,receipt)
         return w,pc,gm,gs,ws,ps,owner
     end
     local function requireOwned()
@@ -110,11 +113,13 @@ function M.new(d)
             local w,pc,gm,gs=d.context()
             assert(valid(w)and valid(pc)and valid(gm)and valid(gs)and pc:IsInPracticeGameMode()
                 and gs.CurrentMatchPhase==5,"Only active Practice can hold a saved setup")
-            local driver,ws,player,ps=w.NetDriver,settings(w),pc.Player,pc.PlayerState
-            local owner=checkObjects(w,pc,gm,gs,driver,ws,player,ps)
-            assert(not paused(w)and not valid(owner),"Practice is already paused; resume it before saving or retrying")
-            receipt={world=identify(w),pc=identify(pc),gm=identify(gm),gs=identify(gs),driver=identify(driver),
+            local world=identify(w)
+            local driver,ws,player,ps=w.NetDriver,settings(w,world),pc.Player,pc.PlayerState
+            local original={world=world,pc=identify(pc),gm=identify(gm),gs=identify(gs),driver=identify(driver),
                 ws=identify(ws),player=identify(player),ps=identify(ps),originalPauseable=gm.bPauseable,dispatched=false}
+            local owner=checkObjects(w,pc,gm,gs,driver,ws,player,ps,original)
+            assert(not paused(w)and not valid(owner),"Practice is already paused; resume it before saving or retrying")
+            receipt=original
             gm.bPauseable=true
             assert(gm.bPauseable==true,"Practice could not enable the setup pause")
             ownedObjects();assert(not cancelled,"Practice pause was cancelled")

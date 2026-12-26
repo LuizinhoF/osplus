@@ -317,15 +317,9 @@ This section is the short resume point for agents/chats. If it conflicts with ol
   equipped-row destination state only while a UMG drag operation is active. The
   equip-confirm flash clears the internal drag-destination flag before pulsing,
   so drop confirmation is not immediately stomped by the tick reset path.
-- Every equip path in the widget calls `OSPlus_FlashEquipConfirm()` before
-  firing `OSPlus_OnEmoteEquipRequested(...)`: owned-to-slot drop, slot-to-slot
-  swap, direct equipped-slot destination click, footer quick equip, and footer
-  picker choice. `OSPlus_FlashEquipConfirm()` owns the shared equip sound
-  (`SFX_OSPlus_UI_Equip`) and the visual pulse, so drag/drop and button/picker
-  equip paths stay consistent. The flash is a high-opacity hot-pink row pulse
-  and resets itself shortly afterward through
-  `OSPlus_ResetEquipConfirmVisual()` so the row returns to the default
-  treatment instead of sticking pink.
+- `OSPlus_FlashEquipConfirm()` pulses the equipped row in hot pink before
+  `OSPlus_OnEmoteEquipRequested(...)` runs. `OSPlus_ResetEquipConfirmVisual()`
+  restores the row. Lua handles the sound after the assignment succeeds.
 - The footer slot picker is now hosted as a `WBP_OSPlusSlotPickerPopover`
   instance inside the old `OSPlusFavoriteStar` compatibility host. The parent
   keeps that host for existing visibility/geometry logic, but the popover owns
@@ -357,16 +351,34 @@ This section is the short resume point for agents/chats. If it conflicts with ol
   `HandleSlotTileClicked(SelectedEmoteId, SlotIndex)` flow, then closes the
   picker host. This keeps slot-choice input inside the reusable widget while
   leaving selected-emote state and equip dispatch in the screen.
-- Optional UI sound hooks are wired through
-  `OSPlus_PlayOptionalUiSound(SoundPath)`. The helper loads a soft path,
-  casts it to `SoundBase`, and plays it as a UI sound only when the asset
-  exists; missing assets compile and remain silent. Current hook points are
-  selected-emote click, tile hover, slot-picker open, and equip confirmation.
-  Planned asset names:
-  `/Game/Mods/OSPlus/UI/Sounds/SFX_OSPlus_UI_Click.SFX_OSPlus_UI_Click`,
-  `/Game/Mods/OSPlus/UI/Sounds/SFX_OSPlus_UI_Open.SFX_OSPlus_UI_Open`,
-  `/Game/Mods/OSPlus/UI/Sounds/SFX_OSPlus_UI_Equip.SFX_OSPlus_UI_Equip`, and
-  `/Game/Mods/OSPlus/UI/Sounds/SFX_OSPlus_UI_Hover.SFX_OSPlus_UI_Hover`.
+- Emote UI sounds use the shared `OSPlus_UIFeedback(int32 Cue)` bridge in
+  `assets.lua`. Tile, filter and picker-card buttons emit hover on entry.
+  Filter clicks and selecting an emote emit a click. The pre-existing footer
+  picker-open branch appears disconnected in the editor graph. Its cue is
+  wired, but the route to it still needs verification in the client.
+  Lua plays the equip cue only after a successful assignment. The audio bridge
+  coalesces the two assignments of a slot swap. Refreshing the grid or
+  redrawing selected details stays silent. The original sound assets remain
+  packaged for compatibility. These widgets no longer load them on interaction.
+
+**Rebuilding the emote widgets**
+
+Use a scratch copy of the UE 5.1.0 project with its editor-only
+`OSPlusEditorBridge` plugin. Include
+[`OSPlusEmoteFeedback.inl`](../../ue-assets/emote-ui/OSPlusEmoteFeedback.inl)
+in `OSPlusEditorBridgeLibrary.cpp` after the helper namespace, just before
+`InspectBlueprintSafe`. Expose a temporary editor command in that copy
+that returns `OSPlusEmoteFeedback::Migrate()`. Build the plugin and run the
+command. It should return `ok` on first application and again on reopen.
+The migration saves `WBP_OSPlusEmoteTile`, `WBP_OSPlusFilterChip`,
+`WBP_OSPlusSlotPickerCard` and `WBP_OSPlusEmoteLoadout`. Cook those widgets
+and their dependent `WBP_OSPlusEquippedSlot` using the [project cook settings](../engine/setup.md).
+Retain all other baseline pak entries, including the `ModActor` at the root.
+
+Check that the cooked emote widgets contain no `OSPlus_PlayOptionalUiSound`
+or `PlaySound2D` references. In the client, check single-click selection,
+double-click equip, swapping two equipped slots, filtering, scrolling and
+leaving the screen mid-load. Graph checks alone cannot verify audible feedback.
 
 **Data ownership.**
 

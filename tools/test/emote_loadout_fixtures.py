@@ -107,6 +107,7 @@ local kismet=obj("Kismet","kismet")
 function kismet:Conv_SoftObjectReferenceToString(v) return v end
 package.loaded.UEHelpers={GetKismetSystemLibrary=function() return kismet end}
 function StaticFindObject(path)
+    if legacyAudio and path:find(":OSPlus_UIFeedback") then return nil end
     if path=="/Script/Engine.KismetSystemLibrary:IsValid" then return function(_,w) return w.alive end end
     if path=="/Script/Engine.Default__KismetSystemLibrary" then return kismet end
     if path=="/Script/UMG.Default__WidgetBlueprintLibrary" then return widgetLibrary end
@@ -153,6 +154,22 @@ end
 """
 
 CASES = {
+    "equip feedback follows accepted assignments, never refreshes": """
+        local cues={}
+        package.loaded.assets={playUI=function(cue,w) cues[#cues+1]={cue,w} end}
+        init() open() drain() assert(#cues==0)
+        equip(ids[1],1) drain()
+        assert(#cues==1 and cues[1][1]=="select" and cues[1][2]==widget)
+        local save=catalog.equipEmoticonToSlot
+        catalog.equipEmoticonToSlot=function() return false end
+        equip(ids[2],1) assert(#cues==1)
+        catalog.equipEmoticonToSlot=save
+        legacyAudio=true
+        equip(ids[2],1) assert(#cues==1 and slots[1]==ids[2])
+        legacyAudio=false
+        package.loaded.assets.playUI=function() error("audio unavailable") end
+        equip(ids[3],1) assert(slots[1]==ids[3])
+    """,
     "cold click, full order and payload, warm revisit": """
         init() assert(paused and reads==1 and decodes==1)
         open() assert(#slots==7 and #grid==10 and calls==10 and scans==0 and parent.active==widget)

@@ -1,4 +1,4 @@
--- Development-only sustained core presentation lifecycle adapter.
+-- Sustained core presentation lifecycle adapter.
 -- REQUIRES the newly cooked AddPracticeCoreBridge extension on the existing
 -- OSPlusDebugPracticeEffects ModActor. Older cooked helpers are rejected.
 -- UE 5.1.0 / UE4SS 265115c0. No activation occurs on require.
@@ -66,11 +66,12 @@ local epoch, failedWorld, failedController = 0, nil, nil
 local cosmeticHooksByPath, cosmeticBusy = {}, false
 local cleanupIndicators
 
-local function log(message)
-    local line = "[LocalPracticeCoreBridge " .. os.date("%H:%M:%S") .. "] " .. message .. "\n"
-    print(line)
-    local trace = io.open("F:/SteamLibrary/steamapps/common/OmegaStrikers/OmegaStrikers/Binaries/Win64/Mods/OmegaStrikersExplorer/local-practice.log", "a")
-    if trace then trace:write(line) trace:close() end
+local function log(message, warning)
+    -- Standalone probes retain verbose traces. Practice reads counters via
+    -- status() and only emits warnings on the game thread.
+    if warning or not adapterContext then
+        print("[LocalPracticeCoreBridge " .. os.date("%H:%M:%S") .. "] " .. message .. "\n")
+    end
 end
 local function valid(object) return object ~= nil and object:IsValid() end
 local function class(object) return valid(object) and object:GetClass():GetFName():ToString() or "none" end
@@ -123,8 +124,21 @@ local function admitted(s, engineValid)
     return world, pc, gm, gs
 end
 local function findHelper(s, world, engineValid)
+    -- Inventory the exact class once per world. Retry replaces the Core,
+    -- while the helper remains owned by effects.start. Resolve its path
+    -- afresh and reject a replacement even if its object name was reused.
+    if s.helper then
+        local actor = StaticFindObject(s.helperObjectPath)
+        assert(engineValid(actor) and matches(actor, s.helper, s.helperName)
+            and path(actor:GetClass()) == s.helperPath, "Recorded effects helper identity changed")
+        local level = actor:GetLevel()
+        assert(engineValid(level) and engineValid(level.OwningWorld)
+            and matches(level.OwningWorld, s.world, s.worldName)
+            and matches(world, s.world, s.worldName), "Recorded effects helper world changed")
+        assert(actor:HasAuthority() and not actor:IsActorBeingDestroyed(), "Effects helper is not live authority")
+        return actor
+    end
     local found
-    -- Explicit entry/refresh/snapshot/stop inventory only; no per-hit Lua work.
     for _, actor in ipairs(FindAllOf("Actor") or {}) do
         if engineValid(actor) and path(actor:GetClass()) == s.helperPath then
             local level = actor:GetLevel()
@@ -137,7 +151,6 @@ local function findHelper(s, world, engineValid)
         end
     end
     assert(found, "Effects helper missing; call effects.start before core bridge start")
-    if s.helper then assert(matches(found, s.helper, s.helperName), "Recorded effects helper identity changed") end
     return found
 end
 local function number(value)
@@ -215,7 +228,7 @@ function M.stop(reason)
     last = summary(s)
     log("epoch=" .. s.epoch .. " stop=" .. tostring(ok) .. " reason=" .. tostring(reason or "requested")
         .. " callbacks=" .. last.callbacks .. " attempts=" .. last.attempts .. " successes=" .. last.successes
-        .. (ok and "" or " error=" .. tostring(err)))
+        .. (ok and "" or " error=" .. tostring(err)), not ok or s.failed)
     return ok, not ok and tostring(err) or nil
 end
 local function fail(s, reason)
@@ -236,14 +249,12 @@ cleanupIndicators = function(s, dyingCore)
     local world = viewportWorld(engineValid)
     if not matches(world, s.world, s.worldName) then
         s.teleportCleanupSkippedWorld, s.teleportPending = true, false
-        log("epoch=" .. s.epoch .. " teleport_cleanup_skipped=world_changed; old-world cleanup unverified")
+        log("epoch=" .. s.epoch .. " teleport_cleanup_skipped=world_changed; old-world cleanup unverified", true)
         return
     end
     local recorded = dyingCore
     if not recorded then
-        for _, core in ipairs(FindAllOf("PMRockCharacter") or {}) do
-            if engineValid(core) and matches(core, s.teleportCore, s.teleportCoreName) then recorded = core break end
-        end
+        recorded = StaticFindObject(assert(s.teleportCoreName:match("^[^ ]+ (.+)$")))
     end
     assert(engineValid(recorded) and matches(recorded, s.teleportCore, s.teleportCoreName)
         and path(recorded:GetClass()) == CORE and actorInWorld(recorded, s, engineValid)
@@ -375,7 +386,7 @@ local function endPlayPost(contextValue, actorValue, reasonValue)
             local called, cleaned, audioError = pcall(onCoreEnd, s.core, s.coreName)
             if not called or cleaned ~= true then
                 s.coreEndAudioError = tostring(called and audioError or cleaned)
-                log("epoch=" .. s.epoch .. " core_end_audio_cleanup_failed=" .. s.coreEndAudioError)
+                log("epoch=" .. s.epoch .. " core_end_audio_cleanup_failed=" .. s.coreEndAudioError, true)
             else s.coreEndAudioError = nil end
         end
         if not indicatorsOK then error(indicatorsError) end
@@ -400,7 +411,7 @@ local function refreshTrail(s, helper, core, engineValid)
         "Current core trail is not native NiagaraComponent")
     local owner = component:GetOwner()
     assert(engineValid(owner) and matches(owner, s.core, s.coreName), "Current core trail has another owner")
-    readBP(s, helper)
+    -- refresh() just checked the BP state for this same binding.
     if matches(component, s.trail, s.trailName) then
         assert(s.bpTrailActive and s.bpTickEnabled and engineValid(helper.CoreTrailComponent)
             and matches(helper.CoreTrailComponent, s.trail, s.trailName), "Same-trail native bridge is inactive; no reconfigure retry")
@@ -450,8 +461,7 @@ local function refresh(s)
     end
     local address, name = identity(core)
     cleanupIndicators(s)
-    readBP(s, helper)
-    local before = s.bp.configurations
+    local before = number(helper.CoreConfigureCount)
     -- Latch the attempted identity before invoking Blueprint. A failed or
     -- uncertain call stops this entry instead of silently replaying it.
     s.core, s.coreName, s.waiting, s.stopped = address, name, false, false
@@ -495,6 +505,7 @@ function M.start(getContext, onCoreEnd)
         session = s
         world, pc = admitted(s, engineValid)
         local helper = findHelper(s, world, engineValid)
+        s.helperObjectPath = assert(path(helper), "Effects helper path unavailable")
         s.helper, s.helperName = identity(helper)
         for _, method in ipairs({CONFIGURE, CONFIGURE_TRAIL, STOP}) do
             local fn = StaticFindObject(s.helperPath .. ":" .. method)

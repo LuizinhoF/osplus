@@ -1,4 +1,4 @@
-"""Exercise the two private transport launch paths without running any commands."""
+"""Exercise the public shell-free launcher and legacy diagnostics without starting a process."""
 import json
 from pathlib import Path
 import sys
@@ -21,6 +21,8 @@ for signal in ('', 'WINEPREFIX', 'STEAM_COMPAT_DATA_PATH', 'STEAM_COMPAT_CLIENT_
             g = lua.globals()
             g.signal, g.base, g.failure = signal, base, failure
             lua.execute(r'''
+                M={diagnostics=true}
+                package.loadlib=function() return nil end
                 state={revision=failure=='revision' and 0 or 98762134}
                 calls={}
                 function log() end
@@ -58,4 +60,43 @@ for signal in ('', 'WINEPREFIX', 'STEAM_COMPAT_DATA_PATH', 'STEAM_COMPAT_CLIENT_
             else:
                 assert len(g.calls) == (0 if failure=='missing' else 2 if failure=='launch' else 1)
             cases.append([signal or 'windows', nested, failure or 'success'])
+for layout in ('flat', 'nested'):
+    for failure in ('', 'missing', 'prepare', 'context', 'revision', 'open', 'write', 'close', 'launch'):
+        lua = LuaRuntime()
+        g = lua.globals()
+        g.failure = failure
+        g.dll = (r'.\ue4ss' if layout == 'nested' else '.') + r'\Mods\OSPlus\sidecar\OSPlusLaunch.dll'
+        lua.execute(r'''
+            M={};DATA='fixture';state={revision=failure=='revision' and 0 or 98762134}
+            calls=0;prepared=0;commands=0
+            function log() end
+            function os.execute() commands=commands+1;error("shell launched") end
+            function package.loadlib(path,name)
+                if failure=='missing' or path~=dll then return nil end
+                if name=='Prepare' then return function(ok)
+                    prepared=prepared+1;return failure~='prepare' and ok
+                end end
+                assert(name=='StartPractice')
+                return function(ok)
+                    calls=calls+1
+                    assert(closed and revision==tostring(state.revision))
+                    return failure~='launch' and ok
+                end
+            end
+            function io.open(path,mode)
+                assert(path==DATA..'/launch-revision.txt' and mode=='wb')
+                if failure=='open' then return nil end
+                closed=false
+                return {write=function(_,r)revision=r;return failure~='write'end,
+                    close=function()closed=true;return failure~='close'end}
+            end
+            function writeContext()assert(prepared==1);return failure~='context'end
+        ''' + launcher + '\nlaunch=launchHelper')
+        ok, reason = lua.eval("function()local ok,why=pcall(launch);return ok,why end")()
+        assert ok == (not failure) and bool(g.helperLaunched)==ok, (layout, failure, reason)
+        assert g.commands == 0 and g.calls == int(failure in ('', 'launch'))
+        if ok:
+            lua.execute('launch();helperLaunched=false;state.revision=98762135;launch()')
+            assert g.calls == 2 and g.prepared == 1 and g.revision == '98762135'
+        cases.append(['native', layout, failure or 'success'])
 print(json.dumps(dict(total=len(cases), passed=len(cases), cases=cases)))

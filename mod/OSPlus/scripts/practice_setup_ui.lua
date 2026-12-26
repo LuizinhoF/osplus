@@ -801,11 +801,21 @@ function M.new(p,botUI)
         if p.queue then
             local queue=p.queue.snapshot()
             if queue.handoff or (queue.state or 0)>=3 then queueLabel=pt and "Partida encontrada" or "Match found"
+            elseif queue.recovering then queueLabel=pt and "Verificando fila…" or "Checking queue…"
+            elseif queue.pending=="role" and queue.busy then queueLabel=pt and "Alterando função…" or "Updating role…"
             elseif queue.busy then queueLabel=pt and "Atualizando busca…" or "Updating search…"
             elseif queue.state==2 then
-                queueLabel=self.queueModeId==queue.queue and self.queueModeName
-                    and ((pt and "Na fila · " or "Queued · ")..self.queueModeName)
-                    or (pt and "Buscando partida…" or "Finding match…")
+                local name=self.queueModeId==queue.queue and self.queueModeName
+                if not queue.nativeBanner and finiteNumber(queue.elapsed) and queue.elapsed>=0 then
+                    -- Reuse the clickable queue badge when travel removes the
+                    -- native timer. The existing page owns Stop search.
+                    local seconds=math.floor(queue.elapsed)
+                    queueLabel=string.format("%02d:%02d · %s",seconds//60,seconds%60,
+                        name or (pt and "Na fila" or "Queued"))
+                else
+                    queueLabel=name and ((pt and "Na fila · " or "Queued · ")..name)
+                        or (pt and "Buscando partida…" or "Finding match…")
+                end
             end
         end
         -- A shortcut can succeed without sending another overlay intent.

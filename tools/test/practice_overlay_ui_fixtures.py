@@ -612,6 +612,24 @@ CASES={
  'guest social is independent of host controls':"ctx.canManageShared=false;overlay(5);assert(friends==1 and #scenarioRequests==0)",
  'stale blocked and unready commands consumed without effects':"overlay(1,3);blocked=true;overlay(6);blocked=false;ctx.ready=false;overlay(5);assert(overlayClears==3 and #scenarioRequests==0 and #requests==0 and friends==0)",
  'queue badge updates without changing drill':"tick();queue.state=2;tick();assert(w.overlay[9]=='Finding match…' and #scenarioRequests==0);pt=true;tick();assert(w.overlay[9]=='Buscando partida…')",
+ 'missing native banner gets a timer on the existing queue button without redrawing every frame':r'''
+  queue.state=2;queue.queue='ranked';queue.elapsed=605;queue.nativeBanner=false
+  adapter.queueModeId='ranked';adapter.queueModeName='Competitive'
+  tick();assert(w.overlay[9]=='10:05 · Competitive')
+  local paints=overlayPublications
+  queue.elapsed=605.9;tick();assert(overlayPublications==paints)
+  queue.elapsed=606;tick();assert(w.overlay[9]=='10:06 · Competitive' and overlayPublications==paints+1)
+  queue.nativeBanner=true;tick();assert(w.overlay[9]=='Queued · Competitive')
+  queue.nativeBanner=false;queue.queue='other';queue.elapsed=0;tick();assert(w.overlay[9]=='00:00 · Queued')
+  pt=true;queue.elapsed=3633;tick();assert(w.overlay[9]=='60:33 · Na fila')
+  queue.state=1;tick();assert(w.overlay[9]=='Buscar partida' and #scenarioRequests==0)
+ ''',
+ 'role requests, recovery, and match handoff supersede a stale timer':r'''
+  queue.state=1;queue.busy=true;queue.pending='role';tick();assert(w.overlay[9]=='Updating role…')
+  queue.recovering=true;queue.state=2;queue.elapsed=15;tick();assert(w.overlay[9]=='Checking queue…')
+  pt=true;tick();assert(w.overlay[9]=='Verificando fila…')
+  queue.handoff=true;tick();assert(w.overlay[9]=='Partida encontrada')
+ ''',
  'match handoff takes priority over any stale search badge':"""
   queue.state=2;queue.handoff=true;tick();assert(w.overlay[9]=='Match found')
   queue.state=3;queue.handoff=nil;pt=true;tick();assert(w.overlay[9]=='Partida encontrada')

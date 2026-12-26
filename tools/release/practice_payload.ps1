@@ -6,8 +6,13 @@ function Get-ReleasePracticePlan {
     $bundleRoot = (Resolve-Path -LiteralPath $Bundle).ProviderPath
     # A self-consistent private test bundle could contain a different helper
     # or cook. Pin the reviewed manifest before reading its payload checksums.
-    if ($Version -in '0.5.0','0.5.1' -and (Get-PartyHash "$bundleRoot/bundle-manifest.json") -cne '5C8A4860102F0D8172747F6DDEE6C09A8C16C18A9EB199FDAD08CF71793F7A3E') {
-        throw "The $Version release requires the reviewed r56-sharing runtime inputs."
+    $reviewed = @('5C8A4860102F0D8172747F6DDEE6C09A8C16C18A9EB199FDAD08CF71793F7A3E')
+    if ($Version -eq '0.5.2') {
+        # Same r56 runtime with the native UI feedback widget cook.
+        $reviewed += '73270228ED62D26B4B1EB30F2904314E0A7CD8EB221411F530232A14825CBD95'
+    }
+    if ($Version -in '0.5.0','0.5.1','0.5.2' -and (Get-PartyHash "$bundleRoot/bundle-manifest.json") -cnotin $reviewed) {
+        throw "The $Version release requires reviewed Practice runtime inputs."
     }
     $manifest = Read-PartyManifest $bundleRoot
     if ($manifest.schema -ne 20) { throw 'The public setup library needs Practice schema 20.' }

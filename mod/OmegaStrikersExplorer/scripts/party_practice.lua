@@ -78,8 +78,26 @@ local function log(message)
     local f = io.open(DATA .. "/practice.log", "a")
     if f then f:write(line) f:close() end
 end
+-- Only reflected /Script classes, functions and default objects may be
+-- reused inside this synchronous reset. Dynamic actor paths always resolve
+-- again, including the pause owner's controller, pawn and world.
+function M.findStatic(key)
+    local lookup=arenaServices.retryLookups
+    if not lookup or key:sub(1,8)~="/Script/" then return StaticFindObject(key) end
+    if not lookup[key] then lookup[key]=StaticFindObject(key) end
+    return lookup[key]
+end
 local function valid(object)
     if object == nil or not object:IsValid() then return false end
+    -- Retry crosses this boundary thousands of times. Reuse just the
+    -- function and its CDO for the synchronous call. Pending-kill checks
+    -- still run for every object, including immediately after native writes.
+    local lookup=arenaServices.retryLookups
+    if lookup then
+        lookup.fn=lookup.fn or StaticFindObject("/Script/Engine.KismetSystemLibrary:IsValid")
+        lookup.library=lookup.library or H.GetKismetSystemLibrary()
+        return lookup.fn(lookup.library,object)==true
+    end
     return StaticFindObject("/Script/Engine.KismetSystemLibrary:IsValid")(H.GetKismetSystemLibrary(), object) == true
 end
 local function class(object) return valid(object) and object:GetClass():GetFName():ToString() or "none" end
@@ -118,12 +136,12 @@ local function context()
     return world, H.GetGameplayStatics():GetPlayerController(world, 0)
 end
 local function gi(world)
-    local value = StaticFindObject("/Script/Prometheus.Default__PMGameplayStatics"):GetPMGameInstance(world)
+    local value = M.findStatic("/Script/Prometheus.Default__PMGameplayStatics"):GetPMGameInstance(world)
     assert(valid(value), "Current GameInstance unavailable")
     return value
 end
-local function serviceState(world)
-    local services = StaticFindObject("/Script/Prometheus.Default__PMServicesSubsystem")
+local function serviceState(world, monitor)
+    local services = M.findStatic("/Script/Prometheus.Default__PMServicesSubsystem")
     local model = services:GetMatchmakingModel(world)
     assert(valid(model) and valid(model.ServicesSubsystem)
         and valid(model.ServicesSubsystem.MatchmakingModel)
@@ -134,7 +152,11 @@ local function serviceState(world)
     if field(status, "State") == nil then status = field(a, "State") ~= nil and a or b end
     local current = field(status, "State")
     assert(out(a, b, "WasCached") == true and type(current) == "number", "Successful matchmaking cache unavailable")
-    return current, services, current == 2 and field(field(status, "Queued"), "Queue") or nil
+    local mode = current == 2 and field(field(status, "Queued"), "Queue") or nil
+    if monitor then
+        return current, services, mode, field(field(status,current == 1 and "Idle" or "Queued"),"Timestamp"), model
+    end
+    return current, services, mode
 end
 local function practiceQueueState(world)
     local value = serviceState(world)
@@ -190,6 +212,12 @@ do
         botClass=botRulesFactory and botRulesFactory.helperClassPath})end
 end
 local function stopArenaServices()
+    local t=entry and entry.scenarioTiming and entry.scenarioTiming.retry
+    if t then
+        log(string.format("PERF action=retry samples=%d failed=%d mean_ms=%.2f max_ms=%.2f",
+            t.count,t.failed,t.totalMs/t.count,t.maxMs))
+        entry.scenarioTiming=nil
+    end
     for _,service in pairs(arenaServices.active)do service:stop()end
     arenaServices.active={}
     if entry then entry.arenaServicesPrepared=nil end
@@ -490,6 +518,30 @@ local function logTerminalStatus(status)
 end
 local function prepareLauncher()
     if launcherCommand then return end
+    -- The base mod and Free Practice have independent Lua states. Both can
+    -- initialize the profile first, even before the sidecar has started.
+    for _,dll in ipairs({[[.\Mods\OSPlus\sidecar\OSPlusLaunch.dll]],
+                         [[.\ue4ss\Mods\OSPlus\sidecar\OSPlusLaunch.dll]]}) do
+        local prepare = package.loadlib(dll, "Prepare")
+        if prepare then
+            assert(prepare(true), "Practice profile directory unavailable")
+            local start = assert(package.loadlib(dll, "StartPractice"), "Incomplete OSPlus launcher")
+            launcherCommand = function(revision)
+                -- Never race the background context writer. The helper waits
+                -- for the complete context matching this launch revision.
+                local file = assert(io.open(DATA .. "/launch-revision.txt", "wb"),
+                    "Cannot open Practice launch revision")
+                local wrote = file:write(revision)
+                local closed = file:close()
+                assert(wrote and closed, "Cannot save Practice launch revision")
+                return start(true)
+            end
+            return
+        end
+    end
+    -- Only pre-existing standalone *developer* bundles can lack the base
+    -- launcher. A damaged public package must not start a shell as fallback.
+    assert(M.diagnostics == true, "OSPlus launcher missing. Reinstall the complete OSPlus package.")
     -- Omega Strikers and its Windows helper share the same Steam prefix.
     -- Match the OSPlus sidecar's environment check. Wine's wscript support
     -- varies, so keep the native helper, IPC files and Steam API in-prefix.
@@ -538,7 +590,13 @@ local function launchHelper()
     assert(writeContext(), "Transport context could not be written")
     local revision = string.format("%.0f", state.revision)
     assert(#revision <= 15 and revision:match("^[1-9]%d*$"), "Invalid transport revision")
-    local ok = os.execute(launcherCommand .. revision)
+    local ok
+    if type(launcherCommand) == "function" then
+        ok = launcherCommand(revision)
+    else
+        assert(M.diagnostics == true, "Unexpected Practice launcher")
+        ok = os.execute(launcherCommand .. revision)
+    end
     assert(ok == true or ok == 0, "Practice transport launcher failed")
     helperLaunched, lastStatusAt = true, os.time()
     log("TRANSPORT helper launch requested; automatic Steam discovery")
@@ -590,12 +648,12 @@ local function stopAssetPreparation()
     end
     entry.botAssets,entry.botSelection,entry.botSpawn,entry.botSpawnPreparation,entry.botRemoval=nil,nil,nil,nil,nil
 end
-local function disarm(reason)
+local function disarm(reason, forgetSearch)
     if coreSpawn then coreSpawn:stop();coreSpawn=nil end
     stopArenaServices()
     stopAssetPreparation()
     stopAbilitySlots()
-    if queue then queue.stop(reason) end
+    if queue then queue.stop(reason,forgetSearch) end
     if network then network.stop() end
     if restoreOniCoreCollision then
         local restored, problem = pcall(restoreOniCoreCollision, reason)
@@ -1796,10 +1854,14 @@ local function progressEntryCover()
             or not valid(activeWorld) or not valid(activePC)
             or activeWorld:GetAddress() ~= session.originWorld or activePC:GetAddress() ~= session.originPc
             or valid(activeWorld.NetDriver) or gi(activeWorld):GetAddress() ~= session.gi then return false end
-        local matchmaking, services, mode = serviceState(activeWorld)
+        local matchmaking, services, mode, stamp, model = serviceState(activeWorld,true)
         if not (queue and queue.homeReady(activeWorld, matchmaking, mode)
             or not queue and matchmaking == 1) then return false end
         if readParty(activeWorld, services).key ~= party.key then return false end
+        -- A ready cover can enter on the same pump as the Home click.
+        if queue and queue.sync and matchmaking == 2 then
+            queue.sync(activeWorld,activePC,party.player,matchmaking,mode,stamp,model,"travel")
+        end
         return not assignedTravel and entry == session
     end
     if not ready() then return end
@@ -2268,7 +2330,7 @@ function M.ensureControls()
     local scope=state.revision..":"..world:GetAddress()..":"..pc:GetAddress()
     if not controls or controlsScope~=scope then
         if controls then controls:stop() end
-        controls=controlsModule.new({context=M.controlContext,log=log,resolveCharacter=function(id)
+        controls=controlsModule.new({context=M.controlContext,valid=valid,findStatic=M.findStatic,log=log,resolveCharacter=function(id)
             local w=context()
             local character,_,problem=require("practice_catalog").resolveCharacter(id,currentCatalog(w))
             assert(character,problem)
@@ -2347,11 +2409,16 @@ function M.ensureBotRules()
     local scope=state.revision..":"..world:GetAddress()..":"..pc:GetAddress()..":"..party.key
     if not botRules or botRulesScope~=scope then
         if botRules then botRules:stop("Practice scope changed")end
-        botRules=botRulesFactory.new({context=M.controlContext,controls=M.ensureControls,valid=valid,loadClass=loadAsset,
+        botRules=botRulesFactory.new({context=M.controlContext,controls=M.currentControls,valid=valid,loadClass=loadAsset,
             instance=gi,partyIdentity=function()return assert(party and party.key,"Native party is unavailable")end,log=log})
         botRulesScope=scope
     end
     return botRules
+end
+-- Each adapter operation re-admits the world through controlContext.
+-- Avoid an additional admission just to fetch that same Lua adapter.
+function M.currentControls()
+    return controls or M.ensureControls()
 end
 function M.botRuleGeneration()
     return (botRules and botRules.generation or 0)..":"..M.setupGeneration()
@@ -2438,6 +2505,10 @@ function M.setupHeld()
     end
     return false
 end
+function M.queueChanging()
+    local status=queue and queue.snapshot and queue.snapshot()
+    return status and status.busy and (not status.recovering or (status.pending or "")~="")
+end
 function M.requireSetupReleased()
     assert(not entry or not entry.botRemoval,"A bot is being removed")
     if savedSetup.runtime then
@@ -2499,7 +2570,8 @@ function M.ensureScenario()
             local clean,why=savedSetup.runtime:stop("Practice scope changed")
             assert(clean==true,why or "Previous setup cleanup is still pending")
         end
-        savedSetup.runtime=savedSetup.factory.new({context=M.controlContext,controls=M.ensureControls,valid=valid,
+        savedSetup.runtime=savedSetup.factory.new({context=M.controlContext,controls=M.currentControls,valid=valid,
+            findStatic=M.findStatic,
             setupPauseChanged=practiceUI and practiceUI.setupPauseChanged,
             partyKey=function()return assert(party and party.key,"Native party is unavailable")end,
             captureRules=M.captureScenarioRules,coreFloor=M.coreFloor,
@@ -2560,7 +2632,7 @@ function M.scenarioAction(kind,revision,forStart)
     local setting=kind=="retryMode" or kind=="coreSpeed" or kind=="coreReset" or kind=="coreLoad" or kind=="coreValidate"
     local retry=kind=="retry" or kind=="confirmRetry"
     assert(setting or kind=="save" or retry or kind=="start" or kind=="edit","Unsupported saved setup action")
-    assert(kind=="start" or not queue or queue.snapshot().busy~=true,"Finish changing queues before starting or retrying")
+    assert(kind=="start" or not M.queueChanging(),"Finish changing queues before starting or retrying")
     if setting then return saved:configure(kind,forStart)end
     if kind=="start" and not saved:snapshot(false).cleanupPending then
         -- Check before unpausing or restoring a moving Core. Never repair from
@@ -2571,34 +2643,38 @@ function M.scenarioAction(kind,revision,forStart)
     -- Low-level Retry can stop at the restored checkpoint. All player
     -- entrypoints run immediately unless the host opted into a held reset.
     local runNow=retry and saved.retryHold~=true
+    if retry then
+        assert(not arenaServices.retryLookups,"A setup reset is already running")
+        arenaServices.retryLookups={}
+    end
     local invoked,ok,why=pcall(saved[kind],saved,runNow or kind=="save" and forStart==true)
+    if retry then arenaServices.retryLookups=nil end
     if invoked and retry and not ok and (why=="confirmRetry" or why=="retryCancelled") then return false,why end
     if invoked and ok then
         entry.scenarioFailure=nil
-        -- Retry respawns the participants. Pause and Start leave the roster
-        -- intact; the pawn, skin, team and spawn paths handle actual changes.
-        -- A full refresh here rediscovers helpers, skins and emotes each time.
-        if retry then
-            if parity then parity.requestRefresh()end
-            M.ensureControls():snapshot()
-        end
+        -- A successful restore verified the exact same pawns, owners, skins,
+        -- teams and tokens after respawn. Core rebinding runs independently.
+        -- Real roster and skin changes still request their own refresh.
     end
     -- The immediate intent path runs between maintenance samples. Keep one
-    -- scalar summary per action until travel. Only F6 writes these to disk.
+    -- scalar summary per action. Flush Retry totals once on exit or travel.
     if owner==entry and world==entry.world and revision==state.revision then
         local metrics=entry.scenarioTiming
         if not metrics or metrics.world~=world or metrics.revision~=revision then
             metrics={world=world,revision=revision};entry.scenarioTiming=metrics
         end
-        local t=metrics[kind] or {count=0,failed=0,maxMs=0}
+        local metric=retry and "retry" or kind
+        local t=metrics[metric] or {count=0,failed=0,maxMs=0}
         t.lastMs=math.max(0,(os.clock()-started)*1000)
+        t.totalMs=(t.totalMs or 0)+t.lastMs
         t.maxMs=math.max(t.maxMs,t.lastMs)
         t.count=t.count+1
         if not invoked or not ok then t.failed=t.failed+1 end
-        metrics[kind]=t
+        metrics[metric]=t
     end
     if not invoked then error(ok,0) end
     assert(ok,why or "Saved setup could not be restored")
+    if retry and practiceUI and practiceUI.feedback then practiceUI.feedback("reset",revision) end
     return true
 end
 function M.scenarioFailure(revision)
@@ -2612,7 +2688,7 @@ function M.scenarioFailure(revision)
 end
 function M.scenePlacementContext(token,revision)
     M.requireSetupReleased()
-    assert(not queue or queue.snapshot().busy~=true,"Finish changing queues before arranging the arena")
+    assert(not M.queueChanging(),"Finish changing queues before arranging the arena")
     assert(revision==state.revision and entry and entry.stage=="active"and entry.role=="host"
         and not assignedTravel and not entry.visualPending and not entry.mapSelection
         and not entry.characterSelection and not entry.botSelection and not entry.botSpawn,
@@ -2622,7 +2698,7 @@ function M.scenePlacementContext(token,revision)
 end
 function M.placeScene(kind,token,point,revision)
     M.requireSetupReleased()
-    assert(not queue or queue.snapshot().busy~=true,"Finish changing queues before arranging the arena")
+    assert(not M.queueChanging(),"Finish changing queues before arranging the arena")
     assert(revision==state.revision and entry and entry.stage=="active"and entry.role=="host"
         and not assignedTravel and not entry.visualPending and not entry.mapSelection
         and not entry.characterSelection and not entry.botSelection and not entry.botSpawn,
@@ -2630,6 +2706,7 @@ function M.placeScene(kind,token,point,revision)
     assert(kind==12 or kind==13,"Unsupported arena placement")
     local result=M.ensureScenario():placeScene(kind,token,point)
     entry.botSpawnGeneration=(entry.botSpawnGeneration or 0)+1
+    if result and practiceUI and practiceUI.feedback then practiceUI.feedback("place",revision) end
     return result
 end
 function M.botRuleSnapshot(token,setup)
@@ -2802,7 +2879,7 @@ function M.botRuleAction(kind,token,rule,revision)
             runtime:retireBot(token,"Bot removed")
         end)
         if not ok then M.finishSetupChange();error(result,0) end
-        entry.botRemoval={token=token,receipt=result}
+        entry.botRemoval={token=token,receipt=result,layout=rule and rule.layout==true}
         entry.lastCreatedBot=nil
         entry.botSetupStatus="Removing bot"
         entry.botSpawnGeneration=(entry.botSpawnGeneration or 0)+1
@@ -2810,6 +2887,7 @@ function M.botRuleAction(kind,token,rule,revision)
     elseif kind==4 then
         runtime:place(token,{x=rule.x,y=rule.y,z=rule.z},snapshot.pawn and snapshot.pawn:K2_GetActorRotation().Yaw or 0)
         if savedSetup.runtime then savedSetup.runtime:noteSetupEdit("position",token)end
+        if practiceUI and practiceUI.feedback then practiceUI.feedback("place",revision) end
         return
     elseif kind==5 or kind==10 then
         assert(type(rule.x)=="number"and rule.x==rule.x and math.abs(rule.x)<=100000
@@ -2876,6 +2954,8 @@ function M.botRuleAction(kind,token,rule,revision)
         local ok,why
         if spec.trigger_kind~="manual"then ok,why=runtime:arm(token)else ok,why=runtime:run(token)end
         assert(ok,why)
+    elseif (kind==5 or kind==10) and practiceUI and practiceUI.feedback then
+        practiceUI.feedback("place",revision)
     end
 end
 local function botSpawnContext(revision)
@@ -2956,7 +3036,10 @@ function M.setupAction(action,token,value,revision)
         return r
     elseif action==2 then return adapter:resetCooldowns()
     elseif action==3 then return adapter:fillEnergy()
-    elseif action==4 then return adapter:respawnCore()
+    elseif action==4 then
+        local result=adapter:respawnCore()
+        if result and result.applied and practiceUI and practiceUI.feedback then practiceUI.feedback("core",revision) end
+        return result
     elseif action==5 then
         assert(value==0 or value==1,"Invalid Overtime state")
         local r=adapter:setOvertime(value==1)
@@ -2981,7 +3064,7 @@ function M.hotkeyAction(kind,ctx)
         -- Keep the old INI key for existing bindings. Start always uses
         -- the entire drill, never a bot selected by a previous menu visit.
         assert(current.canEditArena,"Only the host controls saved setups")
-        if queue and queue.snapshot and queue.snapshot().busy then return false end
+        if M.queueChanging() then return false end
         local saved=M.ensureScenario():snapshot(false)
         if saved.busy or saved.retryPending or saved.cleanupPending and kind~="run_bot_rule" then return false end
         if kind=="run_bot_rule" then
@@ -3087,6 +3170,7 @@ function M.progressBotTransition()
             entry.botSpawnGeneration=(entry.botSpawnGeneration or 0)+1
             if parity then parity.requestRefresh()end
             M.finishSetupChange()
+            if not removal.layout and practiceUI and practiceUI.feedback then practiceUI.feedback("remove",state.revision) end
         elseif status=="failed" then
             entry.botRemoval=nil
             entry.botSetupStatus="Bot removal failed. Leave Practice before trying again."
@@ -3141,6 +3225,9 @@ function M.progressBotSpawn(adapter)
             assert(placed,placementError)
             entry.botSetupStatus="Bot ready"
             entry.botSpawnGeneration=(entry.botSpawnGeneration or 0)+1
+            if not (duplicate and duplicate.layout) and practiceUI and practiceUI.feedback then
+                practiceUI.feedback("spawn",state.revision)
+            end
             log("SETUP bot spawned="..spawn.id.." team="..spawn.team.." token="..token)
         end)
         if not ok then
@@ -3575,7 +3662,7 @@ local function botLayoutContext(revision,readOnly)
         and not entry.botSelection and not entry.botRemoval and not entry.botSpawn
         and not entry.configurationFailed and (readOnly or M.setupHeld()),
         "Pause Setup before editing bots")
-    assert(not queue or queue.snapshot().busy~=true,"Finish changing queues before arranging the arena")
+    assert(not M.queueChanging(),"Finish changing queues before arranging the arena")
     local adapter=M.ensureControls()
     local snapshot=adapter:snapshot()
     assert(snapshot.canManageShared and not snapshot.pending,"Practice setup is busy")
@@ -3689,7 +3776,7 @@ function M.removeLayoutBot(token,revision)
     -- Native removal runs across frames. Recheck the paused host, queue and
     -- world every time, then use the same guarded path as Remove bot.
     botLayoutContext(revision)
-    return M.botRuleAction(8,token,{},revision)
+    return M.botRuleAction(8,token,{layout=true},revision)
 end
 function M.spawnLayoutBot(row,revision)
     local adapter,roster=botLayoutContext(revision)
@@ -5261,7 +5348,7 @@ local function prepareQueueHandoff()
     entry.characterSelection, entry.menuExitRequested = nil, false
     -- Keep mapSelection as a receipt only. An already-issued seamless travel
     -- can visit a transient world and reach its destination after this latch.
-    if queue then queue.stop("native match found") end
+    if queue then queue.stop("native match found",true) end
     if network then network.stop() end
     stopAbilitySlots()
     if parity then pcall(parity.stop, "native match found") end
@@ -5305,7 +5392,7 @@ end
 local function tick()
     local world, pc = context()
     if not world then return end
-    local matchmaking, services, mode = serviceState(world)
+    local matchmaking, services, mode, stamp, model = serviceState(world,true)
     if queue and (entry or state.requested) and (matchmaking >= 3 or assignedTravel
         or state.stage ~= "stopped" and queue.handingOff(state.revision)) then
         prepareQueueHandoff()
@@ -5340,7 +5427,7 @@ local function tick()
         -- teardown (or log a discarded queue operation) on every match tick.
         if state.stage ~= "stopped" and (helperLaunched or entry or state.requested) then
             assignedTravel = true
-            disarm("official matchmaking activity; H1 stops without travelling Home")
+            disarm("official matchmaking activity; H1 stops without travelling Home",true)
         end
         return
     end
@@ -5367,10 +5454,20 @@ local function tick()
     end
     local current = readParty(world, services)
     if party and current.key ~= party.key then
-        disarm("native party changed")
+        disarm("native party changed",true)
         return
     end
     party = current
+    if queue and queue.sync and not assignedTravel then
+        local location = "travel"
+        if entry and entry.stage == "active" and not entry.mapSelection and not entry.menuExitRequested
+            and entry.world == world:GetAddress() then location = "practice"
+        elseif not entry and state.stage == "home" and not state.requested
+            and world:GetFName():ToString() == "MainMenuMap" then location = "home" end
+        local ok, problem = pcall(queue.sync,world,pc,party.player,matchmaking,mode,stamp,model,location)
+        if not ok and not state.queueSyncFailed then log("QUEUE status unavailable: "..tostring(problem)) end
+        state.queueSyncFailed = not ok
+    end
     if not helperLaunched and state.stage == "home" and world:GetFName():ToString() == "MainMenuMap" then launchHelper() end
     writeContext()
     local status = readStatus()
@@ -5471,7 +5568,8 @@ function M.init(ui)
             trialKeys=hotkeys and hotkeys.trialKeys,
             chooseAwakening=M.chooseAwakening, chooseMap=M.chooseMap, log=log,
             botAwakenings=M.botAwakenings,chooseBotAwakening=M.chooseBotAwakening,
-            queue=queue and {catalog=queue.catalog,snapshot=queue.snapshot,request=M.queueRequest,cancel=M.queueCancel} or nil,
+            queue=queue and {catalog=queue.catalog,snapshot=queue.snapshot,request=M.queueRequest,
+                cancel=M.queueCancel,setRole=queue.setRole} or nil,
             readRotation=controlsModule and M.readContentRotation or nil,
             setupSnapshot=controlsModule and M.setupSnapshot or nil,setupGeneration=M.setupGeneration,
             scenePlacementContext=M.scenePlacementContext,placeScene=M.placeScene,

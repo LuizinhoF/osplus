@@ -1,94 +1,92 @@
 # GitHub release distribution
 
-OSPlus public builds are distributed through GitHub Releases on
-`LuizinhoF/osplus`. Google Drive is no longer the release channel.
+[LuizinhoF/osplus](https://github.com/LuizinhoF/osplus/releases) tags the stable version in [dist/version.json](../../dist/version.json) as `v<version>`. For 0.5.2 and later, publish both files from one build. A local version bump alone does not indicate publication.
 
-## Version source
+| Download after publication | Used by |
+| --- | --- |
+| [OSPlus-Setup.exe](https://github.com/LuizinhoF/osplus/releases/latest/download/OSPlus-Setup.exe) | Windows wizard with the exact ZIP embedded |
+| [OSPlus.zip](https://github.com/LuizinhoF/osplus/releases/latest/download/OSPlus.zip) | Linux, Steam Deck, manual extraction and existing updaters |
 
-The source of truth for the public package version is:
+Keep the asset names stable. The ZIP includes `version.json` at its root, `OSPlus Setup.exe` and legacy batch entry points using `practice.ps1`. Linux and Steam Deck use `bash install.sh`, Python 3.8+ and Proton. See [player instructions](../../dist/README.txt) for updates, launch options and removal.
 
-```text
-dist/version.json
-```
+## Build and verify
 
-Release tags use the same version with a `v` prefix:
+From the repo root, use 64-bit Windows PowerShell 5.1, MSVC x64, the .NET Framework C# compiler and Python 3. Check the working tree, update `dist/version.json` and `CHANGELOG.md`, and prepare UTF-8 Markdown notes.
 
-```text
-0.2.1 -> v0.2.1
-```
-
-Every GitHub Release must upload this asset:
-
-- `OSPlus.zip`
-
-The archive must contain `version.json` at its root. Both installers copy that
-same manifest to `Mods/OSPlus/version.json` only after all required mod files
-have been installed successfully. The sidecar reads this marker when comparing
-the installed build with the relay's latest stable release.
-
-The update scripts use GitHub's stable latest-release URL:
-
-```text
-https://github.com/LuizinhoF/osplus/releases/latest/download/OSPlus.zip
-```
-
-That means the asset name must stay `OSPlus.zip` even when the release tag
-changes.
-
-## User install and update
-
-Install:
-
-- Windows: extract `OSPlus.zip`, run `install.bat`.
-- Linux / Steam Deck: extract `OSPlus.zip`, run `bash install.sh`.
-
-Update:
-
-- Windows: run `update.bat` from an extracted OSPlus package.
-- Linux / Steam Deck: run `bash update.sh` from an extracted OSPlus package.
-
-The updater downloads the latest `OSPlus.zip`, extracts it to a temporary
-folder, and reruns the installer. The install scripts remain idempotent and are
-the only code path that writes into the game folder.
-
-## Preparing a combined build
-
-From 0.5.0 the package includes Free Practice. Close the game and both
-helpers before installing. Start with a fresh install or stock 0.4.1.
-Restore any private Practice build with its own uninstaller first. Keep
-the extracted archive for later removal. Linux and Steam Deck use Python 3.
-
-Build into a new directory to preserve the previous release. Use a
-standalone base pak from UE 5.1.0 and the reviewed, extracted schema 20
-Practice bundle. Its manifest identifies the cooked assets and shared
-OSPlus executable. The shipping Lua entry point omits the private F6
-binding. Supply the release transport separately. The 0.5.0 input hashes
-and pre-publication checks are in the [candidate record](../releases/0.5.0-candidate.md).
+0.5.2 uses the [reviewed 0.5.0 transport and sidecar](../releases/0.5.0-candidate.md) with two new UI cooks. Pair the emote pak with the Practice bundle containing the matching native audio events. [Practice assembly](../../tools/release/practice_payload.ps1) pins the schema 20 manifest and transport, then takes shipping Lua from the checkout. The public entry point omits the private F6 diagnostic binding. For changed base assets, compile, save and [cook with UE 5.1.0](../engine/setup.md), check fresh output, and package a standalone pak with `ue-assets/package_logicmod.ps1`.
 
 ```powershell
-.\build_dist.ps1 -PakPath $pak -PracticeBundle $bundle -TransportPath $transport -OutputDirectory $newDirectory
-$zip = Join-Path $newDirectory OSPlus.zip
-python -B tools/test/public_release_archive.py $zip $bundle $pak $transport
+$ErrorActionPreference = 'Stop'
+$inputs = @{
+    PakPath = '.codex-work/emote-native-audio/OSPlus.pak'
+    PracticeBundle = '.codex-work/ui-audio-build/bundle'
+    TransportPath = '.codex-work/release-050/transport/party_practice_transport.exe'
+}
 ```
 
-Check the exit codes. Record the printed SHA-256 with the archive. Run
-the installer fixtures and in-game smoke tests on that same build.
-Building and inspecting the ZIP never require closing the game.
-
-## Publishing a verified build
-
-After approval, use a clean `main` checkout containing the tested source,
-with `GH_TOKEN` or `GITHUB_TOKEN` set. Use the recorded checksum as
-`$reviewedSha256`. The publisher checks the filename, checksum, version,
-channel, required Practice files and UTF-8 notes before contacting GitHub.
+Build into a new directory. For an existing candidate, skip this block and set `$candidate` to its path.
 
 ```powershell
-.\tools\release\publish_github_release.ps1 -SkipBuild -ArchivePath $zip -ArchiveSha256 $reviewedSha256 -NotesPath .\docs\releases\0.5.0-patch-notes.md
+$candidate = '.codex-work/release-052/rc-' + [guid]::NewGuid().ToString('N').Substring(0,8)
+.\build_dist.ps1 @inputs -OutputDirectory $candidate
 ```
 
-The publisher creates the `v<version>` release and uploads `OSPlus.zip`.
-Without an archive override, `-SkipBuild` uses `dist/OSPlus.zip`. Omitting
-`-SkipBuild` rebuilds from the default inputs under `.codex-work/packaged`.
-An existing release keeps its notes and its same-name asset can be
-replaced. Check remote state before retrying. Verify the public tag,
-target commit, notes, asset and downloaded hash after publication.
+Run the [offline verifier](../../tools/test/verify_release_candidate.ps1) on a trusted local build with its `native/` outputs intact. The paths above are examples from this workstation. Substitute your reviewed inputs.
+
+```powershell
+.\tools\test\verify_release_candidate.ps1 @inputs -Directory $candidate
+```
+
+It reapplies the pins, runs [the ZIP audit](../../tools/test/public_release_archive.py), checks the standalone EXE against its native output and compares the embedded ZIP by SHA-256. The audit checks sources, binaries, launcher checksum, execute bits, eight PAKs and 64 Practice checksums. Record both printed hashes, inputs, commit and results. Recheck against the final checkout if sources change.
+
+## Installer and runtime checks
+
+Use the matching staged package. Set `$legacy` to the extracted official 0.4.1 `mod/` folder. Omitting `-LegacyMod` skips that fixture. Choose a new `$previews` directory.
+
+```powershell
+$package = Join-Path $candidate 'OSPlus'
+.\tools\test\windows_practice_release.ps1 -Package $package -LegacyMod $legacy
+.\tools\test\windows_setup_backend_test.ps1 -Package $package
+.\tools\test\windows_setup_ui_test.ps1 -OutputDirectory $previews -IconPath "$candidate/native/OSPlus.ico"
+```
+
+These use synthetic Steam trees or off-screen previews. Separately, `.\tools\test\windows_setup_package_test.ps1 -Directory $candidate` checks temporary extraction, integrity, cleanup and read-only Steam discovery on the host.
+
+Run each launcher test with the project's Python 3.11 Lua 5.4 binding. They use disposable processes and a loopback-only sidecar profile. Stop on any nonzero exit.
+
+```powershell
+py -3.11 -B tools/windows-launch/test_launch.py --dll "$candidate/native/OSPlusLaunch.dll"
+py -3.11 -B tools/windows-launch/test_sidecar.py $package
+```
+
+Run `python3 -B tools/test/public_practice_linux_test.py` on Linux or WSL. It tests the installer source with synthetic files. Report Proton and game coverage separately.
+
+### Upgrade and recovery cases
+
+| Starting state | Expected behavior on install |
+| --- | --- |
+| Fresh, stock 0.4.1, managed 0.5.0 or 0.5.1, reinstall | Keep settings. Both older managed releases require an empty launcher target. |
+| Matching UE4SS and existing `Mods/mods.txt` | Restore missing `dwmapi.dll`, `Mods/BPModLoaderMod/Scripts/main.lua` and `Mods/shared/UEHelpers/UEHelpers.lua`. Preserve existing proxies. If loader script and entry are both absent, insert the loader before OSPlus. Disabled, ambiguous or misordered entries block installation. |
+| Fresh runtime or missing mod list | Supply all missing bundled dependencies. |
+| Partial legacy base without a marker or with a valid marker through 0.4.1, leftover Practice PAKs, or both | Review all overlaps together. Include unowned files at any of the seven verified Practice PAK paths even when identical. Combine missing loader files, a markerless base and `OSPlusPracticeUI.pak` to exercise the RC6 repair. |
+| Managed Practice PAK changed or missing | Review and back up changed files. Recreate missing files. Uninstall still requires matching receipts and contents. |
+| Different readable, nonempty game EXE | Warn and continue. Missing EXE, incompatible Steam library or unsupported UE4SS block installation. |
+
+Recovery requires approval in Setup or an interactive terminal. Test refusal and stale approval for zero changes. Verify backups under `<game>/OSPlus-backups/<unique>/` before replacement, including affected markers and mod list. Check rollback, backup retention after uninstall, and preservation of `sidecar/config.json`, saves and unrelated mods.
+
+Stop on incomplete receipts, invalid or newer unreceipted markers, unowned launchers, modified managed scripts or active private Practice builds. Restore private builds with their own uninstaller first. Public installers write `Mods/OSPlus/version.json` last for sidecar update checks.
+
+Coordinate live installation and wait for the game and both helpers to exit. Check Home, Practice entry and return, console flashes, single sidecar and shutdown. For chat changes include send, receive and next match. Document unavailable checks.
+
+## Publish the verified pair
+
+Publish only with authorization from a clean `main` checkout containing the tested source. Confirm the commit exists on GitHub. Use `GH_TOKEN` or `GITHUB_TOKEN`, the recorded hashes and reviewed notes.
+
+```powershell
+$zip = Join-Path $candidate 'OSPlus.zip'
+.\tools\release\publish_github_release.ps1 -SkipBuild -ArchivePath $zip -ArchiveSha256 $reviewedSha256 -SetupSha256 $reviewedSetupSha256 -NotesPath $notes
+```
+
+The [publisher](../../tools/release/publish_github_release.ps1) checks the pair before contacting GitHub. Omitting `-SkipBuild` rebuilds from defaults. Omitting the archive override selects `dist/OSPlus.zip`. Inspect remote state before retrying. Reusing a release keeps its notes, deletes same-name assets before replacement and removes any separate `version.json` asset.
+
+Verify the public tag, commit, notes and both assets. Download both files anonymously from the stable links into a separate folder, compare both hashes and check the [update service](https://play-osplus.duckdns.org/updates/latest). Keep evidence in the release record and logs with artifacts.

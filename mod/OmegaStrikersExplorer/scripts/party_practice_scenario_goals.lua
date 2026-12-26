@@ -49,22 +49,30 @@ function M.new(d)
     local function valid(v)return d.valid(v)==true end
     local function id(v)assert(valid(v),"A goal setup object disappeared");return tostring(v:GetAddress()).."|"..v:GetFullName()end
     local function path(v)return v:GetFullName():match("^[^ ]+ (.+)$")end
-    local function live(a,w)return valid(a)and not a:IsActorBeingDestroyed()and valid(a:GetLevel())and id(a:GetLevel().OwningWorld)==id(w)end
+    -- Within one synchronous read GetLevel and GetLoadedLevel return native
+    -- wrappers. Reuse the verified level only until the next mutation.
+    local function live(a,w,worldId)
+        if not valid(a)or a:IsActorBeingDestroyed()then return nil end
+        local level=a:GetLevel()
+        if valid(level)and id(level.OwningWorld)==(worldId or id(w))then return level end
+    end
     local function current()
         local w,pc,gm,gs=d.context()
-        assert(valid(w)and live(pc,w)and live(gm,w)and live(gs,w)and pc:IsLocalController()
+        local worldId=valid(w)and id(w)
+        assert(worldId and live(pc,w,worldId)and live(gm,w,worldId)and live(gs,w,worldId)and pc:IsLocalController()
             and pc:IsInPracticeGameMode()and pc:HasAuthority()and gm:HasAuthority()and gs:HasAuthority()
             and gs.CurrentMatchPhase==5 and valid(w.NetDriver)and not valid(w.NetDriver.ServerConnection),
             "Only the active Practice host manages goal setups")
         local terrain=gs.CurrentTerrainData;assert(valid(terrain),"Arena terrain is not ready")
         local gameplay=d.findObject(GAMEPLAY);assert(valid(gameplay),"Goal setup streaming library unavailable")
         local stream=d.invoke("/Script/Engine.GameplayStatics:GetStreamingLevel",gameplay,w,terrain.StreamingId)
-        assert(valid(stream)and stream:IsLevelLoaded()and stream:IsLevelVisible()and not stream:IsStreamingStatePending()
-            and valid(stream:GetLoadedLevel())and id(stream:GetLoadedLevel().OwningWorld)==id(w),"Wait for the arena to finish loading before saving goals")
-        local now={world=id(w),pc=id(pc),gm=id(gm),gs=id(gs),driver=id(w.NetDriver),terrain=id(terrain),
+        local loaded=valid(stream)and stream:IsLevelLoaded()and stream:IsLevelVisible()and not stream:IsStreamingStatePending()
+            and stream:GetLoadedLevel()
+        assert(loaded and valid(loaded)and id(loaded.OwningWorld)==worldId,"Wait for the arena to finish loading before saving goals")
+        local now={world=worldId,pc=id(pc),gm=id(gm),gs=id(gs),driver=id(w.NetDriver),terrain=id(terrain),
             player=id(pc.Player),
             map=w:GetFName():ToString(),terrainPath=path(terrain),persistentLevel=id(w.PersistentLevel),
-            terrainLevel=id(stream:GetLoadedLevel()),gateLevel=id(gm:GetLevel())}
+            terrainLevel=id(loaded),gateLevel=id(gm:GetLevel())}
         if scope then for k,v in pairs(scope)do assert(now[k]==v,"Goal setup session changed")end
         else scope={};for k,v in pairs(now)do scope[k]=v end end
         return w,gm,gs,now
@@ -86,27 +94,31 @@ function M.new(d)
         assert(math.abs(remaining-handleRemaining)<0.005,"A goal timer has an unexpected callback")
         return {exists=true,paused=paused,remaining=remaining}
     end
-    local function receipt(a,w,gm,isGate)
-        assert(live(a,w)and a:HasAuthority(),"A goal actor changed authority")
+    local function receipt(a,level,isGate)
+        assert(level and a:HasAuthority(),"A goal actor changed authority")
         local class=path(a:GetClass());local owner=a:GetOwner()
         assert((isGate and gateClasses[class])or(not isGate and barriers[class]),"This goal type does not support saved setups yet")
         local expected=isGate and scope.gateLevel or scope.terrainLevel
         local family=not isGate and persistentBarriers[class]
         if family and scope.map==family.map and family.terrains[scope.terrainPath]then expected=scope.persistentLevel end
-        assert(id(a:GetLevel())==expected,"Goal actors are between arena layers; wait for loading to finish")
-        if isGate then assert(valid(owner)and id(owner)==id(gm),"A goal gate changed owner")end
+        local levelId=id(level)
+        assert(levelId==expected,"Goal actors are between arena layers; wait for loading to finish")
+        local ownerId=valid(owner)and id(owner)or false
+        if isGate then assert(ownerId==scope.gm,"A goal gate changed owner")end
         if coupled[class]then assert(d.supportsLinkedFamily and d.supportsLinkedFamily(class)==true,
             "Saved goal state for "..coupled[class].." needs its linked arena hazards")end
-        return {id=id(a),class=class,owner=valid(owner)and id(owner)or false,level=id(a:GetLevel())}
+        return {id=id(a),class=class,owner=ownerId,level=levelId}
     end
     local function inventory()
         local w,gm,gs,now=current();local result={barriers={},gates={},scope=now};local objects={}
         for _,entry in ipairs({{"Terrain_Breakout_Base_C","barriers",false},{"Terrain_MovingGoalWall_C","gates",true}})do
-            local list=d.findAll(entry[1])or {};assert(#list<=128,"Too many goal actors to save safely")
+            local classPath=ROOT..entry[1]:sub(1,-3).."."..entry[1]
+            local list=d.findAll(entry[1],w,classPath)or {};assert(#list<=128,"Too many goal actors to save safely")
             local seen={}
             for _,a in ipairs(list)do
-                if live(a,w)then
-                    local row=receipt(a,w,gm,entry[3]);assert(not seen[row.id],"Duplicate goal actor in setup")
+                local level=live(a,w,now.world)
+                if level then
+                    local row=receipt(a,level,entry[3]);assert(not seen[row.id],"Duplicate goal actor in setup")
                     seen[row.id]=true;result[entry[2]][#result[entry[2]]+1]=row;objects[row.id]=a
                 end
             end
@@ -142,6 +154,7 @@ function M.new(d)
     local function validate(saved,mode)
         assert(type(saved)=="table"and saved.version==1,"Saved goal setup is unavailable")
         local now,objects=inventory()
+        local phases=mode=="start"and {}or nil
         for k,v in pairs(now.scope)do assert(saved.scope[k]==v,"Saved goal setup belongs to another session")end
         for _,name in ipairs({"barriers","gates"})do
             assert(#now[name]==#saved[name],"Goal actors changed; save a new setup")
@@ -160,6 +173,7 @@ function M.new(d)
                     end
                     assert(near(state.initial,old.state.initial,0.001),"Goal gate anchor changed; save a new setup")
                     if mode=="start"then
+                        phases[row.id]=state.openTimer
                         assert(not state.moving and not state.closeTimer.exists and near(state.position,old.state.position,0.01)
                             and near(state.rotation,old.state.rotation,0.01)and state.hidden==old.state.hidden and state.collision==old.state.collision,
                             "A restored goal gate changed; retry the setup")
@@ -167,10 +181,10 @@ function M.new(d)
                 end
             end
         end
-        return objects
+        return objects,phases
     end
     local function guard(row,a)
-        local w,gm=current();local fresh=receipt(a,w,gm,gateClasses[row.class]==true)
+        local w=current();local fresh=receipt(a,live(a,w,scope.world),gateClasses[row.class]==true)
         for _,k in ipairs({"id","class","owner","level"})do assert(row[k]==fresh[k],"Goal actor changed during restore")end
     end
     local function clear(a,callback,field,check)
@@ -183,7 +197,9 @@ function M.new(d)
         d.invoke("/Script/Engine.NetPushModelHelpers:MarkPropertyDirtyFromRepIndex",lib(PUSH),a,index,d.name(name))
     end
     local function setRep(a,name,value,index,notify,check)
-        check();a[name]=value;dirty(a,name,index);check();if notify then a[notify](a);check()end
+        -- Called in a contiguous block bracketed by check(). The previous
+        -- write's postcondition is also the next write's precondition.
+        a[name]=value;dirty(a,name,index);check();if notify then a[notify](a);check()end
     end
     local self={}
     function self:capture(implicit)
@@ -232,8 +248,7 @@ function M.new(d)
         end
         for _,row in ipairs(saved.barriers)do
             local a=objects[row.id];guard(row,a)
-            if a.TerrainBreakoutState~=row.state then a:SetTerrainBreakoutState(row.state)end
-            guard(row,a)
+            if a.TerrainBreakoutState~=row.state then a:SetTerrainBreakoutState(row.state);guard(row,a)end
             assert(a.TerrainBreakoutState==row.state,"Goal barrier did not restore")
         end
         for _,row in ipairs(saved.gates)do
@@ -241,6 +256,7 @@ function M.new(d)
             check();a:FlushNetDormancy();check()
             a.MoveDirection=s.direction;a.FinalLocation=vec(s.final);a.NextLocation=vec(s.next)
             a.OpeningMoveSpeed=s.speed;a.OvertimeActive=s.overtime
+            check()
             setRep(a,"StartingLocation",vec(s.starting),14,nil,check)
             setRep(a,"IsCurrentlyOpening",false,11,"OnRep_IsCurrentlyOpening",check)
             setRep(a,"GameHidden",s.hidden,12,"OnRep_GameHidden",check)
@@ -265,10 +281,12 @@ function M.new(d)
     end
     function self:start(saved)
         if not held then return true end
-        local objects=validate(saved,"start")
+        -- Validation read every timer in this paused world. No callback or
+        -- write intervenes before checking the held phase.
+        local objects,phases=validate(saved,"start")
         for _,row in ipairs(held.timers)do
-            local t=timerState(objects[row.id],"TryStartOpeningGates","TryOpenGatesTimer")
-            assert(t.exists and t.paused and math.abs(t.remaining-row.remaining)<0.005,"Restored goal timer changed; retry the setup")
+            local t=phases[row.id]
+            assert(t and t.exists and t.paused and math.abs(t.remaining-row.remaining)<0.005,"Restored goal timer changed; retry the setup")
         end
         local savedRows={};for _,row in ipairs(saved.gates)do savedRows[row.id]=row end
         for _,row in ipairs(held.timers)do

@@ -6,14 +6,11 @@ your whole game install.
 
 ## Install
 
-Download the latest OSPlus release:
+Close Omega Strikers and download the [latest release](https://github.com/LuizinhoF/osplus/releases/latest).
 
-https://github.com/LuizinhoF/osplus/releases/latest
-
-Extract `OSPlus.zip`, then run:
-
-- Windows: `install.bat`
-- Linux / Steam Deck: `bash install.sh`
+- **Windows** — Open `OSPlus-Setup.exe`, check the Steam folder and choose **Install**.
+  If you use the ZIP, extract it and open `OSPlus Setup.exe` inside. Earlier releases use `install.bat`.
+- **Linux / Steam Deck** — Extract `OSPlus.zip` and run `bash install.sh`.
 
 Linux / Steam Deck users must also set this Omega Strikers Steam Launch Option:
 
@@ -23,14 +20,15 @@ WINEDLLOVERRIDES="dwmapi=n,b" %command%
 
 ## Free Practice
 
-Choose **Free Practice** at Home, including while queued. **Find match**
-starts a real search from the arena. The original **Practice** mode remains
+Choose **Free Practice** at Home, including while queued. In **Find match**,
+pick **Goalie**, **Forward** or **Flex** and choose a mode to start a real
+search. Open the queue badge to cancel. The original **Practice** mode remains
 available. For a first drill, open **Set up → Drills → Read the angle**,
 place an opponent, press **Start** and pass them the Core. **Retry** repeats
 the setup. Open **Saved setups** to keep a lineup or preview a shared code.
 
-See the [English and Brazilian Portuguese notes](docs/releases/0.5.0-patch-notes.md)
-for the experimental two-player mode and upgrade steps.
+See [what changed in 0.5.2](docs/releases/0.5.2-patch-notes.md) and the
+[Free Practice introduction](docs/releases/0.5.0-patch-notes.md) for the experimental two-player mode.
 See [Free Practice controls and sharing](docs/features/party-practice.md) for setup codes and what gets shared.
 
 ## In-match chat
@@ -46,20 +44,18 @@ The expanded chat also shows which players are currently connected to OSPlus.
 
 ## Update
 
-From an extracted OSPlus package, run:
+Close the game first.
 
-- Windows: `update.bat`
-- Linux / Steam Deck: `bash update.sh`
-
-The updater downloads the latest `OSPlus.zip` from GitHub Releases and reruns
-the installer.
+- **Windows** — Download the latest `OSPlus-Setup.exe` and choose **Update**.
+  The older `update.bat` also works from an extracted package.
+- **Linux / Steam Deck** — Run `bash update.sh` from the extracted package.
 
 ## Uninstall
 
-From an extracted OSPlus package, run:
+Use the package for your installed version.
 
-- Windows: `uninstall.bat`
-- Linux / Steam Deck: `bash uninstall.sh`
+- **Windows** — Open Setup again and choose **Uninstall**. On older versions use `uninstall.bat`.
+- **Linux / Steam Deck** — Run `bash uninstall.sh` from the extracted package.
 
 The uninstaller removes OSPlus files and asks before removing shared UE4SS
 files, because another mod may also be using them.

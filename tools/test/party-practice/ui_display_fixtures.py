@@ -77,9 +77,158 @@ function action(id,revision)
  W.QueuePendingAction=1;W.QueuePendingId=id or 'queue:normal';W.QueuePendingRevision=revision or CTX.revision
  W.QueueBusy=true
 end
+function rolePage()
+ W.IsOpen=true;W.ActiveKind=5;STATUS.can_role=true;STATUS.role='flex';COUNTS.role=0
+ function PROVIDER.queue.setRole(role)
+  COUNTS.role=COUNTS.role+1;STATUS.pending='role';STATUS.busy=true;STATUS.target=role
+ end
+end
+-- Mirror UPanelWidget::AddChild's reparenting, without an engine or any real UI.
+function layout()
+ local function object(outer)
+  local obj={outer=outer,children={}}
+  function obj:IsValid()return true end
+  function obj:GetOuter()return self.outer end
+  function obj:GetParent()return self.parent end
+  function obj:GetAddress()return self end
+  function obj:IsA(cls)return cls==self.class end
+  function obj:SetVisibility(flag)self.visibility=flag end
+  function obj:SetJustification(flag)self.justification=flag end
+  function obj:SetPadding(v)self.padding=v end
+  function obj:SetSize(v)self.size=v end
+  function obj:AddChild(child)
+   if child.parent then
+    for i,c in ipairs(child.parent.children)do
+     if c==child then table.remove(child.parent.children,i);break end
+    end
+   end
+   self.children[#self.children+1]=child;child.parent=self;child.slot=object(self)
+   return child.slot
+  end
+  obj.AddChildToHorizontalBox=obj.AddChild
+  return obj
+ end
+ function W:IsValid()return true end
+ function W:GetAddress()return self end
+ local cls,scrollClass=object(),object()
+ package.loaded.UEHelpers.GetKismetSystemLibrary=function()return {} end
+ function StaticFindObject(path)
+  if path=='/Script/UMG.HorizontalBox' then return cls end
+  if path=='/Script/UMG.ScrollBox' then return scrollClass end
+  assert(path=='/Script/Engine.KismetSystemLibrary:IsValid')
+  return function(_,o)return o:IsValid()end
+ end
+ COUNTS.strip=0
+ function StaticConstructObject(c,tree)
+  assert(c==cls and tree==W.WidgetTree)
+  COUNTS.strip=COUNTS.strip+1
+  local strip=object(tree);strip.class=cls;return strip
+ end
+ W.WidgetTree=object(W);W.QueueScroll=object(W.WidgetTree);W.QueueScroll.class=scrollClass
+ for i=0,5 do
+  W['QueueRow'..i]=object(W.WidgetTree)
+  W['QueueTitle'..i]=object(W.WidgetTree)
+  W['QueueDetail'..i]=object(W.WidgetTree)
+  W.QueueScroll:AddChild(W['QueueRow'..i])
+ end
+end
 '''
 
 CASES = {
+    'the attached role strip precedes all modes and keeps authored buttons across a second mount': r'''
+      rolePage();layout();refresh()
+      local view=W.QueueScroll.children;local strip=view[1]
+      assert(#view==4 and #strip.children==3 and COUNTS.strip==1)
+      for i=0,2 do
+        local button=strip.children[i+1]
+        assert(view[i+2]==W['QueueRow'..i] and button==W['QueueRow'..(i+3)])
+        assert(button.slot.size.Value==1 and button.slot.size.SizeRule==1)
+        assert(W['QueueTitle'..(i+3)].justification==1 and W['QueueDetail'..(i+3)].visibility==1)
+      end
+      resetState();refresh();assert(COUNTS.strip==1 and view[1]==strip and #view==4)
+    ''',
+    'absent layout support leaves all six authored actions accessible and never changes preference': r'''
+      rolePage();ROWS[3]={id='queue:ai',name='Co-op'};refresh()
+      assert(W.rows[3][1]=='queue:ai' and W.rows[4][2]=='Goalie' and W.rows[5][2]=='Flex' and W.rows[6][2]=='Forward')
+      assert(W.rows[4][4] and W.rows[5][5] and not W.rows[5][4] and W.rows[6][4])
+      for i=1,5 do NOW=NOW+1;refresh()end
+      assert(COUNTS.role==0 and COUNTS.request==0 and COUNTS.row==6)
+    ''',
+    'personal preference waits for native readback and never submits a queue operation': r'''
+      rolePage();refresh();action(W.rows[4][1]);refresh()
+      assert(W.IsOpen and W.QueueBusy and W.message=='Selecting Goalie…' and W.rows[5][5])
+      assert(COUNTS.request==0 and COUNTS.role==1 and STATUS.target=='goalie')
+      action();refresh();assert(COUNTS.request==0)
+      STATUS.busy=false;STATUS.pending='';STATUS.role='goalie';refresh()
+      assert(W.rows[4][5] and not W.rows[5][5] and W.queueEnabled and W.IsOpen and W.message=='Preferred role')
+      action(W.rows[4][1]);refresh();assert(COUNTS.role==1)
+      W.IsOpen=false;refresh();W.IsOpen=true;STATE.language='pt-BR';refresh()
+      assert(W.rows[4][2]=='Goleiro' and W.rows[4][5] and W.rows[6][2]=='Atacante')
+      action(W.rows[6][1]);refresh();assert(STATUS.target=='forward' and W.message=='Selecionando Atacante…')
+      STATUS.busy=false;STATUS.pending='';STATUS.role='forward';refresh()
+      action();refresh();assert(COUNTS.request==1 and COUNTS.role==2 and W.IsOpen)
+    ''',
+    'a duplicate click during search startup cannot hijack the expected queue receipt': r'''
+      rolePage();refresh();action();refresh()
+      assert(COUNTS.request==1 and W.QueueBusy and W.IsOpen)
+      action('#role/goalie');refresh();assert(COUNTS.role==0)
+      STATUS.busy=false;STATUS.state=2;STATUS.queue=ROWS[1].id;refresh()
+      assert(not W.IsOpen and COUNTS.close==1 and W.QueueCanCancel)
+    ''',
+    'idle guests can change personal roles without authorizing a search or cancellation': r'''
+      rolePage();STATUS.can_control=false;CTX.canQueue=false;refresh()
+      assert(W.queueEnabled and not W.rows[1][4] and not W.rows[2][4] and W.rows[6][4])
+      action();refresh();W.QueuePendingAction=2;refresh()
+      assert(COUNTS.request==0 and COUNTS.cancel==0)
+      action(W.rows[6][1]);refresh();assert(COUNTS.role==1 and STATUS.target=='forward')
+      STATUS.busy=false;STATUS.state=2;STATUS.queue=ROWS[1].id;STATUS.role='forward';refresh()
+      assert(not W.CanManageQueue and not W.rows[4][4] and W.rows[6][5])
+      action('#role/goalie');refresh();assert(COUNTS.role==1 and COUNTS.request==0)
+    ''',
+    'queued leaders keep Stop search and queue switching with read-only role buttons': r'''
+      rolePage();STATUS.state=2;STATUS.queue=ROWS[1].id;ROWS[1].equipped=true;refresh()
+      assert(W.QueueCanCancel and W.queueEnabled and W.rows[2][4] and W.rows[5][5])
+      assert(not W.rows[4][4] and not W.rows[6][4])
+      action('#role/forward');refresh();assert(COUNTS.role==0 and COUNTS.request==0)
+      W.QueuePendingAction=2;refresh();assert(COUNTS.cancel==1)
+    ''',
+    'stale hidden busy and forged role actions never reach native methods': r'''
+      rolePage();refresh()
+      action('#role/goalie',42);refresh();action('#role/goalie');refresh(true)
+      W.IsOpen=false;action('#role/goalie');refresh()
+      W.IsOpen=true;STATUS.busy=true;action('#role/goalie');refresh()
+      STATUS.busy=false;STATUS.can_role=false;action('#role/goalie');refresh()
+      STATUS.can_role=true;action('#role/alien');refresh();action('#other');refresh()
+      STATUS.handoff=true;action('#role/goalie');refresh()
+      assert(COUNTS.role==0 and COUNTS.request==0 and COUNTS.cancel==0)
+    ''',
+    'catalog failure clears stale choices without disabling cancellation and recovers on the next poll': r'''
+      rolePage();STATUS.state=2;STATUS.queue=ROWS[1].id;ROWS[1].equipped=true;refresh()
+      local catalog=PROVIDER.queue.catalog
+      function PROVIDER.queue.catalog()error('native playlist unavailable')end
+      NOW=NOW+1;refresh()
+      assert(W.QueueCanCancel and W.queueEnabled and W.rows[1][1]=='' and W.message:find('Searching for a match'))
+      PROVIDER.queue.catalog=catalog;NOW=NOW+1;refresh();assert(W.rows[1][5])
+      function PROVIDER.queue.catalog()error('native playlist unavailable')end
+      W.IsOpen=false;STATE.hudModeKey=nil;refresh();assert(W.QueueCanCancel and W.queueEnabled)
+      W.IsOpen=true;refresh();W.QueuePendingAction=2;refresh();assert(COUNTS.cancel==1)
+    ''',
+    'travel recovery empties stale role and mode controls until fresh state arrives': r'''
+      rolePage();refresh();STATUS.busy=true;STATUS.recovering=true;refresh()
+      assert(W.QueueBusy and not W.QueueCanCancel and W.message=='Checking queue…')
+      for i=1,6 do assert(W.rows[i][1]=='')end
+      STATE.language='pt-BR';refresh();assert(W.message=='Verificando fila…')
+      STATUS.busy=false;STATUS.recovering=false;STATUS.state=2;STATUS.queue=ROWS[1].id;refresh()
+      assert(W.QueueCanCancel and W.queueEnabled and W.rows[1][1]==ROWS[1].id)
+    ''',
+    'additional playlists use a local pager and keep the current role': r'''
+      rolePage();for i=3,7 do ROWS[i]={id='queue:'..i,name='Mode '..i}end
+      for i=1,4 do
+        refresh();assert(W.rows[1][1]==ROWS[2*i-1].id and W.rows[3][1]=='#more' and W.rows[5][5])
+        action(W.rows[3][1]);refresh()
+      end
+      assert(W.rows[1][1]==ROWS[1].id and COUNTS.request==0 and COUNTS.role==0)
+    ''',
     'confirmed native search and cancellation both return to the pitch': r'''
       W.IsOpen=true;W.ActiveKind=5;action();refresh()
       assert(STATUS.busy and W.IsOpen and COUNTS.close==0)

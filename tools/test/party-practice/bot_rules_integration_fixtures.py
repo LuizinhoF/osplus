@@ -27,7 +27,10 @@ def section(start, end):
     return SOURCE[begin:SOURCE.index(end, begin)]
 
 ROUTES = section('function M.controlContext()', 'function M.ensureControls()')
+ROUTES += 'do\n' + section('function M.findStatic(key)', 'local function class(object)') + 'M.testValid=valid\nend\n'
+ROUTES += section('local function stopArenaServices()', '-- Retain only our native loading task') + 'M.testStop=stopArenaServices\n'
 ROUTES += section('function M.ensureBotRules()', 'function M.readContentRotation(')
+ROUTES += section('function M.setupAction(', 'function M.hotkeyContext()')
 ROUTES += section('function M.hotkeyContext()', 'function M.progressSetup()')
 ROUTES += section('function M.progressSetup()', 'local function checkUIRevision(')
 
@@ -144,7 +147,9 @@ function prepareBot()
  -- observations so each case still measures its requested action in isolation.
  M.botRuleAction(1,'bot1',rule(),11);CONFIGURES={};COMMANDS={}
 end
-function M.setupAction(kind,token,value,revision)COMMANDS[#COMMANDS+1]={kind=kind,token=token,revision=revision}end
+function adapter:resetCooldowns()COMMANDS[#COMMANDS+1]={kind=2}end
+function adapter:fillEnergy()COMMANDS[#COMMANDS+1]={kind=3}end
+function adapter:respawnCore()COMMANDS[#COMMANDS+1]={kind=4};return {applied=true}end
 function M.swapTeam()COMMANDS[#COMMANDS+1]={kind='team'}end
 SCENARIO_FACTORY_COUNT=0;SCENARIO_CALLS={};SCENARIO_WAITING=false
 savedSetup={}
@@ -166,6 +171,79 @@ end}
 '''
 
 CASES = {
+    'audio_reset_waits_for_confirmation_and_success':r'''
+      local heard={}
+      practiceUI={feedback=function(name,revision)assert(revision==11);heard[#heard+1]=name end}
+      local scenario=M.ensureScenario()
+      SCENARIO_REJECT=true;failed(function()M.scenarioAction('retry',11)end);SCENARIO_REJECT=false
+      scenario.confirmRetry=scenario.retry
+      function scenario:retry()return false,'confirmRetry'end
+      assert(not M.scenarioAction('retry',11))
+      M.scenarioAction('save',11);M.scenarioAction('start',11)
+      assert(#heard==0)
+      M.scenarioAction('confirmRetry',11)
+      assert(table.concat(heard)== 'reset')
+    ''',
+    'audio_core_requires_host_and_positive_readback':r'''
+      local heard={}
+      practiceUI={feedback=function(name,revision)assert(revision==11);heard[#heard+1]=name end}
+      local controls=M.ensureControls()
+      function controls:respawnCore()return {applied=READY}end
+      entry.role='guest';failed(function()M.setupAction(4,'self',0,11)end);entry.role='host'
+      READY=false;assert(not M.setupAction(4,'self',0,11).applied and #heard==0)
+      READY=true;assert(M.setupAction(4,'self',0,11).applied and table.concat(heard)=='core')
+    ''',
+    'audio_manual_bot_changes_wait_for_receipts_and_do_not_repeat':r'''
+      local heard={}
+      practiceUI={feedback=function(name,revision)assert(revision==11);heard[#heard+1]=name end}
+      M.spawnBot('Dubu',1,{x=10,y=0,z=0},11)
+      SPAWN_WAIT=true;M.progressBotTransition();assert(#heard==0)
+      SPAWN_WAIT=false;M.progressBotTransition();M.progressBotTransition()
+      M.botRuleAction(8,'bot1',{},11)
+      REMOVAL_WAIT=true;M.progressBotTransition();assert(table.concat(heard)=='spawn')
+      REMOVAL_WAIT=false;M.progressBotTransition();M.progressBotTransition()
+      assert(table.concat(heard,',')=='spawn,remove')
+    ''',
+    'audio_does_not_chatter_during_layout_load_or_failed_spawn':r'''
+      local heard={}
+      practiceUI={feedback=function(name)heard[#heard+1]=name end}
+      M.spawnBot('Dubu',1,{x=10,y=0,z=0},11,{layout=true,level=2,name='Dubu'})
+      M.progressBotTransition();assert(entry.botSetupStatus=='Bot ready')
+      M.botRuleAction(8,'bot1',{layout=true},11)
+      M.progressBotTransition();assert(entry.botSetupStatus=='Bot removed')
+      M.spawnBot('Kai',1,{x=10,y=0,z=0},11)
+      SELECTION_FAIL=true;M.progressBotTransition()
+      assert(not entry.botSpawn and #heard==0)
+    ''',
+    'retry_reuses_only_static_functions_and_rechecks_every_object_then_logs_once':r'''
+      local count,checks,flushes=0,0,0
+      local actor={alive=true,IsValid=function()return true end}
+      local fn=function(_,v)checks=checks+1;return v.alive end
+      function StaticFindObject(path)
+        count=count+1
+        if path:find("IsValid") then return fn end
+        return {}
+      end
+      function H.GetKismetSystemLibrary()return {}end
+      local saved=M.ensureScenario();local previous
+      function saved:retry()
+        local f=M.findStatic('/Script/Engine.Actor:ForceNetUpdate')
+        assert(f~=previous and f==M.findStatic('/Script/Engine.Actor:ForceNetUpdate'))
+        previous=f
+        assert(M.findStatic('/Game/Map.Actor')~=M.findStatic('/Game/Map.Actor'))
+        actor.alive=true;for i=1,1000 do assert(M.testValid(actor))end
+        actor.alive=false;assert(not M.testValid(actor))
+        return true
+      end
+      arenaServices.active={}
+      function log(message)
+        assert(message:find('action=retry samples=2 failed=0 mean_ms=',1,true))
+        flushes=flushes+1
+      end
+      M.scenarioAction('retry',11);M.scenarioAction('retry',11)
+      assert(count==8 and checks==2002 and flushes==0)
+      M.testStop();M.testStop();assert(flushes==1 and not entry.scenarioTiming)
+    ''',
     'checkpoint_round_trip_uses_the_real_executor_and_rehydrates_identical_behavior':r'''
       local function context()return {session=11,active=true,world='arena',party=party.key,role='host'}end
       local function noop()return true end
@@ -249,17 +327,31 @@ CASES = {
       assert(queries==2 and GOAL_CHECKS==2 and #SCENARIO_CALLS==2)
       assert(SCENARIO_CALLS[1]=='retry' and SCENARIO_CALLS[2]=='retry')
     ''',
-    'only_a_reset_rebuilds_participant_presentation_and_roster':r'''
+    'verified_reset_skips_rebuilding_the_same_presentation_and_roster':r'''
       local refreshes,scans=0,0
       parity={requestRefresh=function()refreshes=refreshes+1 end}
       function M.ensureControls()return {snapshot=function()scans=scans+1 end}end
       for _,kind in ipairs({'edit','save','start','edit','start'})do M.scenarioAction(kind,11)end
       assert(refreshes==0 and scans==0)
       M.scenarioAction('retry',11)
-      assert(refreshes==1 and scans==1)
+      assert(refreshes==0 and scans==0 and not arenaServices.retryLookups)
       SCENARIO_REJECT=true
       failed(function()M.scenarioAction('retry',11)end)
-      assert(refreshes==1 and scans==1)
+      assert(refreshes==0 and scans==0 and not arenaServices.retryLookups)
+    ''',
+    'passive_queue_reads_allow_retry_but_pending_commands_still_block_it':r'''
+      local status={busy=true,recovering=true,pending=""}
+      queue={snapshot=function()return status end}
+      M.scenarioAction('retry',11);assert(SCENARIO_RUN)
+      status.pending='stopping'
+      failed(function()M.scenarioAction('retry',11)end)
+      assert(#SCENARIO_CALLS==1)
+    ''',
+    'native_error_drops_scoped_lookup_cache_before_next_retry':r'''
+      local saved=M.ensureScenario()
+      function saved:retry()assert(arenaServices.retryLookups);error('native failure')end
+      failed(function()M.scenarioAction('retry',11)end)
+      assert(arenaServices.retryLookups==nil and entry.scenarioTiming.retry.failed==1)
     ''',
     'scenario_timing_is_scoped_bounded_and_preserves_native_errors':r'''
       local t=0;os.clock=function()return t end

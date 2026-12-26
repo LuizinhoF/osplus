@@ -173,6 +173,8 @@ package.preload.UEHelpers=function()return {FindOrAddFName=function(s)return s e
 for _,kind in ipairs({'goals','hazards'})do
  package.preload['party_practice_scenario_'..kind]=function()return {keepsLive=function()return LIVE_HAZARDS end,new=function(dependencies)
   NATIVE_CONTEXT=dependencies.context
+  NATIVE_INVOKE=dependencies.invoke
+  NATIVE_ACTORS=dependencies.findAll
   return {capture=function(_,implicit)
     if kind=='goals' and MOVING_GATE then
       assert(implicit,'Wait for goals')
@@ -200,7 +202,10 @@ local function copy(v)
  local t={} for k,item in pairs(v)do t[k]=copy(item)end return t
 end
 function make()
- return MODULE.new({beforeRetry=BEFORE_RETRY,context=function()return WORLD,PC,GM,GS,ROLE,REV end,controls=function()return CONTROLS end,
+ return MODULE.new({beforeRetry=BEFORE_RETRY,context=function()
+   if CONTEXT_CALLS then CONTEXT_CALLS=CONTEXT_CALLS+1 end
+   return WORLD,PC,GM,GS,ROLE,REV
+ end,controls=function()return CONTROLS end,
  setupPauseChanged=function(held)PAUSE_EVENTS=(PAUSE_EVENTS or '')..(held and '+' or '-')end,
  log=function(msg)if TRACE then TRACE[#TRACE+1]=msg end end,valid=valid,partyKey=function()return PARTY end,
  goalMarkers=function()return GOAL_MARKERS end,
@@ -224,6 +229,79 @@ end
 function fail(fn,contains)local ok,err=pcall(fn);assert(not ok,'expected rejection');if contains then assert(tostring(err):find(contains,1,true),tostring(err))end end
 '''
 CASES = {
+    'typed_world_collector_rechecks_after_pause_and_after_native_disable': r'''
+      local cls=object('/Script/Prometheus.PMPredictedActor')
+      local count,spawned=0,nil
+      local h=require('UEHelpers')
+      local statics=h.GetGameplayStatics()
+      function h.GetGameplayStatics()return statics end
+      function statics:GetAllActorsOfClass(w,kind,out)
+        assert(w==WORLD and kind==cls and #out==0);count=count+1
+        for i,v in ipairs(PREDICTED)do out[i]=v end
+      end
+      function FindAllOf()error('unexpected global scan')end
+      BEFORE_RETRY=function()
+        spawned=creation(BOT)
+        function spawned:IsA(k)return k==cls end
+      end
+      local c=make();c:save();count=0;c:retry(true)
+      assert(count==3 and spawned.bDisabledAndMarkedForDestruction and not PAUSED)
+    ''',
+    'typed_inventory_falls_back_on_failed_dispatch_or_foreign_output': r'''
+      local cls=object('/Script/Prometheus.PMPredictedActor')
+      local h=require('UEHelpers')
+      local c=make()
+      local statics=h.GetGameplayStatics()
+      function h.GetGameplayStatics()return statics end
+      function statics:GetAllActorsOfClass()error('unavailable')end
+      assert(NATIVE_ACTORS('PMPredictedActor',WORLD,cls.name)==PREDICTED)
+      function statics:GetAllActorsOfClass(w,k,out)out[1]=object('wrong')end
+      assert(NATIVE_ACTORS('PMPredictedActor',WORLD,cls.name)==PREDICTED)
+    ''',
+    'retry_six_participants_bounds_transform_reads_and_no_empty_cleanup_rescan': r'''
+      for i=1,4 do GS.PlayerArray[i+2]=makeParticipant('bot'..i,true,300+i*25) end
+      local c=make();c:save()
+      local scans,locations,rotations=0,0,0
+      local scan=FindAllOf
+      FindAllOf=function(name)scans=scans+1;return scan(name)end
+      for _,ps in ipairs(GS.PlayerArray)do
+        local pawn=ps.pawn
+        function pawn:K2_GetActorLocation()locations=locations+1;return self.location end
+        function pawn:K2_GetActorRotation()rotations=rotations+1;return self.rotation end
+      end
+      CONTEXT_CALLS=0
+      c:retry(true)
+      -- Preflight + paused inventory. Position readback follows teleport.
+      assert(scans==2 and locations==12 and rotations==6 and CONTEXT_CALLS<=120)
+      assert(not PAUSED and MANUAL_STARTS==1 and c:snapshot().retryCount==1)
+      for _,ps in ipairs(GS.PlayerArray)do assert(ps.cooldownsCleared and ps.progression==400)end
+    ''',
+    'retry_does_not_reuse_preflight_inventory_across_pause': r'''
+      local duringPause
+      BEFORE_RETRY=function()duringPause=creation(BOT)end
+      local c=make();c:save()
+      local scan,scans=FindAllOf,0
+      FindAllOf=function(name)scans=scans+1;return scan(name)end
+      c:retry(true)
+      assert(scans==3 and duringPause.bDisabledAndMarkedForDestruction and not PAUSED)
+    ''',
+    'hazard_dispatch_reuses_verified_function_and_paths_still_resolve': r'''
+      local c=make()
+      local count=0
+      StaticFindObject=function(path)
+        count=count+1;assert(path=='/Script/Engine.Example:Sample')
+        return function(receiver,value)assert(receiver==GM);return value end
+      end
+      local fn=setmetatable({},{__call=function(self,receiver,value)assert(receiver==GS);return value end})
+      assert(NATIVE_INVOKE(fn,GS,9)==9 and count==0)
+      assert(NATIVE_INVOKE('/Script/Engine.Example:Sample',GM,10)==10 and count==1)
+    ''',
+    'retry_rechecks_live_training_after_cooldown_callback': r'''
+      local c=make();c:save()
+      ON_CLEAR=function(ps)ps.EquippedTrainings[1]=asset('changed training')end
+      fail(function()c:retry(true)end,'Awakenings changed')
+      assert(not PAUSED and not c:snapshot().canRetry and #RULE_ARMS==0)
+    ''',
     'explicit_progression_and_overtime_prompt_before_any_reset_even_when_false_or_zero': r'''
       local callbacks=0
       BEFORE_RETRY=function()callbacks=callbacks+1;return true end

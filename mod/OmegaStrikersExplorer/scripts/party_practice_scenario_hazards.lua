@@ -74,13 +74,22 @@ function M.new(d)
     local function valid(v)return d.valid(v)==true end
     local function id(v)assert(valid(v),"An arena setup object disappeared");return tostring(v:GetAddress()).."|"..v:GetFullName()end
     local function path(v)return valid(v)and v:GetFullName():match("^[^ ]+ (.+)$")or nil end
-    local function live(a,w)return valid(a)and not a:IsActorBeingDestroyed()and valid(a:GetLevel())and id(a:GetLevel().OwningWorld)==id(w)end
+    local function live(a,w,worldId)
+        if not valid(a)or a:IsActorBeingDestroyed()then return nil end
+        local level=a:GetLevel()
+        if valid(level)and id(level.OwningWorld)==(worldId or id(w))then return level end
+    end
     local function lib(p)local o=d.findObject(p);assert(valid(o),"Arena setup library unavailable: "..p);return o end
-    local function call(p,cdo,...)assert(valid(d.findObject(p)),"Arena setup native function unavailable: "..p);return d.invoke(p,lib(cdo),...)end
+    local function call(p,cdo,...)
+        local fn=d.findObject(p)
+        assert(valid(fn),"Arena setup native function unavailable: "..p)
+        return d.invoke(fn,lib(cdo),...)
+    end
     local function timer(a,method,...)return call("/Script/Engine.KismetSystemLibrary:"..method,KISMET,a,...)end
     local function current()
         local w,pc,gm,gs=d.context()
-        assert(valid(w)and live(pc,w)and live(gm,w)and live(gs,w)and pc:IsLocalController()
+        local worldId=valid(w)and id(w)
+        assert(worldId and live(pc,w,worldId)and live(gm,w,worldId)and live(gs,w,worldId)and pc:IsLocalController()
             and pc:IsInPracticeGameMode()and pc:HasAuthority()and gm:HasAuthority()and gs:HasAuthority()
             and gs.CurrentMatchPhase==5 and valid(w.NetDriver)and not valid(w.NetDriver.ServerConnection),
             "Only the active Practice host manages arena setups")
@@ -88,15 +97,17 @@ function M.new(d)
         local terrainPath=path(terrain)
         local kinds=maps[terrainPath]
         assert(kinds or M.keepsLive(terrainPath),"Saved hazard phases are not supported in this arena yet")
-        assert(valid(pc.Player)and valid(pc.Player.PlayerController)and id(pc.Player.PlayerController)==id(pc),
+        local player,pcId=pc.Player,id(pc)
+        assert(valid(player)and valid(player.PlayerController)and id(player.PlayerController)==pcId,
             "Arena setup local player changed")
-        local now={world=id(w),pc=id(pc),gm=id(gm),gs=id(gs),driver=id(w.NetDriver),terrain=id(terrain),player=id(pc.Player)}
+        local now={world=worldId,pc=pcId,gm=id(gm),gs=id(gs),driver=id(w.NetDriver),terrain=id(terrain),player=id(player)}
         if scope then for k,v in pairs(scope)do assert(now[k]==v,"Arena setup session changed")end
         else scope={};for k,v in pairs(now)do scope[k]=v end end
         local stream=call("/Script/Engine.GameplayStatics:GetStreamingLevel",GAMEPLAY,w,terrain.StreamingId)
-        assert(valid(stream)and stream:IsLevelLoaded()and stream:IsLevelVisible()and not stream:IsStreamingStatePending()
-            and valid(stream:GetLoadedLevel())and id(stream:GetLoadedLevel().OwningWorld)==id(w),"Wait for the arena to finish loading")
-        now.level=id(stream:GetLoadedLevel());now.persistent=id(w.PersistentLevel)
+        local loaded=valid(stream)and stream:IsLevelLoaded()and stream:IsLevelVisible()and not stream:IsStreamingStatePending()
+            and stream:GetLoadedLevel()
+        assert(loaded and valid(loaded)and id(loaded.OwningWorld)==worldId,"Wait for the arena to finish loading")
+        now.level=id(loaded);now.persistent=id(w.PersistentLevel)
         return w,gs,now,kinds
     end
     local function paused()
@@ -104,12 +115,15 @@ function M.new(d)
         assert(call("/Script/Engine.GameplayStatics:IsGamePaused",GAMEPLAY,w)==true,
             "Pause the restored setup before changing its arena phase")
     end
-    local function receipt(a,w,now,kind)
-        local r=recipes[kind];assert(live(a,w)and a:HasAuthority()and r.classes[path(a:GetClass())],"Arena hazard ownership changed")
+    local function receipt(a,level,now,kind)
+        local r=recipes[kind]
+        local classPath=level and a:HasAuthority()and path(a:GetClass())
+        assert(classPath and r.classes[classPath],"Arena hazard ownership changed")
         local expected=r.persistent and now.persistent or now.level
-        assert(id(a:GetLevel())==expected,"Arena hazard is not in the selected terrain")
+        local levelId=id(level)
+        assert(levelId==expected,"Arena hazard is not in the selected terrain")
         local owner=a:GetOwner()
-        return {id=id(a),class=path(a:GetClass()),level=id(a:GetLevel()),owner=valid(owner)and id(owner)or false,kind=kind}
+        return {id=id(a),class=classPath,level=levelId,owner=valid(owner)and id(owner)or false,kind=kind}
     end
     local function functions(r)
         for _,t in ipairs(r.timers)do assert(valid(d.findObject(r.base..":"..t[1])),"Arena timer callback unavailable: "..t[1])end
@@ -165,7 +179,7 @@ function M.new(d)
     local function inventory(saving)
         local w,_,now,kinds=current();local result={version=1,scope=now,actors={},requiresStart=false};local objects={}
         result.keepsLive=kinds==nil
-        if result.keepsLive then return result,objects end
+        if result.keepsLive or #kinds==0 then return result,objects end
         -- Resolve the entire mutation boundary before the first timer/state
         -- write, including APIs not needed by this particular saved phase.
         for _,n in ipairs({"K2_ClearTimer","K2_SetTimer","K2_InvalidateTimerHandle","K2_IsValidTimerHandle", "K2_PauseTimer","K2_UnPauseTimer"})do
@@ -174,11 +188,12 @@ function M.new(d)
         assert(valid(d.findObject("/Script/Engine.NetPushModelHelpers:MarkPropertyDirtyFromRepIndex")),"Arena replication API unavailable")
         for _,kind in ipairs(kinds)do
             local r=recipes[kind];functions(r)
-            local list=d.findAll(r.scan)or {};assert(#list<=64,"Too many arena hazards to save safely")
+            local list=d.findAll(r.scan,w,r.base)or {};assert(#list<=64,"Too many arena hazards to save safely")
             local found=0
             for _,a in ipairs(list)do
-                if live(a,w)then
-                    local row=receipt(a,w,now,kind);assert(not objects[row.id],"Duplicate arena hazard")
+                local level=live(a,w,now.world)
+                if level then
+                    local row=receipt(a,level,now,kind);assert(not objects[row.id],"Duplicate arena hazard")
                     row.state=state(a,kind,saving);objects[row.id]=a;result.actors[#result.actors+1]=row;found=found+1
                     for _,t in ipairs(row.state.timers)do if t.exists and not t.paused then result.requiresStart=true end end
                 end
@@ -207,7 +222,7 @@ function M.new(d)
         return objects,now
     end
     local function guard(row,a)
-        local w,_,now=current();local fresh=receipt(a,w,now,row.kind)
+        local w,_,now=current();local fresh=receipt(a,live(a,w,now.world),now,row.kind)
         for _,k in ipairs({"id","class","level","owner","kind"})do assert(row[k]==fresh[k],"Arena hazard changed during restore")end
     end
     local function resolveCleanup(identity)
@@ -358,7 +373,9 @@ function M.new(d)
     function self:restore(saved,hold)
         paused();assert(not recovery,"Arena recovery must finish before Retry")
         local objects,before=validate(saved)
-        if before.keepsLive then return true end
+        -- Ahten City and Digital World have no mutable hazard phase. Both
+        -- inventories have been verified empty. No timer work is needed.
+        if #before.actors==0 then return true end
         invalidHandle=call("/Script/Engine.KismetSystemLibrary:K2_InvalidateTimerHandle",KISMET,{})
         assert(call("/Script/Engine.KismetSystemLibrary:K2_IsValidTimerHandle",KISMET,invalidHandle)==false,
             "Arena timer handle preparation failed")

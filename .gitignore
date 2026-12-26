@@ -1,6 +1,7 @@
 # ─── Build artifacts ─────────────────────────────────────────────────────────
 dist/OSPlus/
 dist/OSPlus.zip
+dist/OSPlus-Setup.exe
 dist/*.zip
 sidecar/bundle.js
 sidecar/sea-prep.blob

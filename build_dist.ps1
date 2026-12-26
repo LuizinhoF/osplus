@@ -61,6 +61,7 @@ if ($PAK_SRC.StartsWith(([IO.Path]::GetFullPath($DIST) + [IO.Path]::DirectorySep
 }
 Write-Ok "Pak input: $PAK_SRC"
 $includePractice = [version]$releaseVersion -ge [version]'0.5.0'
+$includeSetup = [version]$releaseVersion -ge [version]'0.5.2'
 if ($includePractice) {
     if (-not (Test-Path -LiteralPath $PracticeBundle -PathType Container)) {
         throw 'Free Practice requires a reviewed schema 20 bundle. Supply -PracticeBundle and -TransportPath.'
@@ -335,6 +336,20 @@ if ($includePractice) {
     Copy-Item -LiteralPath "$ROOT/dist/practice.ps1","$ROOT/dist/practice.py" -Destination $DIST
     Write-ReleasePracticePayload -Plan $practice -Destination $DIST
 }
+if ($includeSetup) {
+    . "$PSScriptRoot/tools/release/windows_components.ps1"
+    $outputRoot = [IO.Path]::GetDirectoryName($ZIP_OUT)
+    $components = if ($OutputDirectory) { Join-Path $outputRoot 'native' }
+        else { Join-Path $ROOT '.codex-work/packaged/windows' }
+    [void][IO.Directory]::CreateDirectory($components)
+    New-SetupIcon "$components/OSPlus.ico"
+    Build-OSPlusLauncher $components
+    Build-OSPlusSetup $components "$DIST/practice.ps1" $releaseVersion
+    Copy-Item -LiteralPath "$components/OSPlus Setup.exe" -Destination $DIST
+    Copy-Item -LiteralPath "$components/OSPlusLaunch.dll" -Destination "$DIST/mod/sidecar"
+    $digest = (Get-FileHash -LiteralPath "$components/OSPlusLaunch.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$DIST/launch.sha256",$digest + "`n",[Text.Encoding]::ASCII)
+}
 Convert-FileToLf "$DIST\install.sh"
 Convert-FileToLf "$DIST\uninstall.sh"
 Convert-FileToLf "$DIST\update.sh"
@@ -347,6 +362,11 @@ Write-Ok "Copied installers + updater + README.txt + version.json"
 Write-Step "[7/7] Zipping dist"
 if ($OutputDirectory -and (Test-Path -LiteralPath $ZIP_OUT)) { throw 'Unexpected candidate archive already present.' }
 New-DistributionZip -SourceDir $DIST -OutputZip $ZIP_OUT
+if ($includeSetup) {
+    Build-OSPlusSetup $components "$DIST/practice.ps1" $releaseVersion $ZIP_OUT
+    Copy-Item -LiteralPath "$components/OSPlus-Setup.exe" -Destination $outputRoot -Force
+    Write-Ok "Windows standalone installer: $outputRoot\OSPlus-Setup.exe"
+}
 $zipSize = [math]::Round((Get-Item $ZIP_OUT).Length / 1MB, 2)
 Write-Ok "Created $ZIP_OUT ($zipSize MB)"
 

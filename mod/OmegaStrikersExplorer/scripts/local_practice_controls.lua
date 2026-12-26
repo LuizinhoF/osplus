@@ -49,46 +49,47 @@ local function unwrap(v)
     end
     return v
 end
-local function valid(v)
-    return v~=nil and v:IsValid()
-        and StaticFindObject("/Script/Engine.KismetSystemLibrary:IsValid")(H.GetKismetSystemLibrary(),v)==true
-end
-local function same(a,b) return valid(a) and valid(b) and a:GetAddress()==b:GetAddress() end
-local function identity(v) return valid(v) and {address=v:GetAddress(),name=v:GetFullName()} or nil end
-local function matches(v,key) return key and valid(v) and v:GetAddress()==key.address and v:GetFullName()==key.name end
-local function path(v) return valid(v) and v:GetFullName():match("^[^ ]+ (.+)$") or nil end
-local function text(v) return type(v)=="string" and v or v:ToString() end
-local function integer(v,minimum,maximum)
-    assert(type(v)=="number" and v==v and v==math.floor(v) and v>=minimum and v<=maximum,"Invalid Practice integer")
-    return v
-end
-local function actorIn(v,world)
-    return valid(v) and not v:IsActorBeingDestroyed() and same(v:GetWorld(),world)
-end
-local function typeIs(v,name) return valid(v) and v:IsA(StaticFindObject("/Script/Prometheus."..name)) end
-local function ready(pawn) return valid(pawn) and pawn:IsFullyInitialized() and not pawn:IsDead() end
-local function levelBounds(ps)
-    -- Level/GetCharacterLevel and LevelCap are progression points. Native
-    -- DetermineLevelMilestonesGained divides them by LevelMilestone for the
-    -- displayed level. StartingLevel is initial progression, not a lower bound
-    -- (shipping Practice starts at 100 points with StartingLevel=600).
-    local maximum=integer(ps:GetMaxCharacterLevel(),1,2147483647)
-    local milestone=integer(ps.LevelMilestone,1,2147483647)
-    local raw=integer(ps:GetCharacterLevel(),0,maximum)
-    local displayedMaximum=integer(math.floor(maximum/milestone),0,1000)
-    return 0,displayedMaximum,math.floor(raw/milestone),raw,maximum,milestone
-end
-local function owned(ps,controller,pawn,world,authority)
-    assert(actorIn(ps,world) and actorIn(controller,world) and actorIn(pawn,world)
-        and typeIs(ps,"PMPlayerState") and typeIs(pawn,"PMCharacter")
-        and same(ps:GetOwner(),controller) and same(controller.PlayerState,ps)
-        and same(controller:K2_GetPawn(),pawn) and same(ps:GetPawn(),pawn)
-        and same(pawn.PlayerState,ps) and same(pawn:GetController(),controller),"Practice target ownership changed")
-    if authority then assert(ps:HasAuthority() and controller:HasAuthority() and pawn:HasAuthority(),"Practice target is not authoritative") end
-end
-
 function M.new(deps)
     assert(type(deps)=="table" and type(deps.context)=="function","Practice controls context is required")
+    local findStatic=deps.findStatic or StaticFindObject
+    local valid=deps.valid or function(v)
+        return v~=nil and v:IsValid()
+            and StaticFindObject("/Script/Engine.KismetSystemLibrary:IsValid")(H.GetKismetSystemLibrary(),v)==true
+    end
+    local function same(a,b) return valid(a) and valid(b) and a:GetAddress()==b:GetAddress() end
+    local function identity(v) return valid(v) and {address=v:GetAddress(),name=v:GetFullName()} or nil end
+    local function matches(v,key) return key and valid(v) and v:GetAddress()==key.address and v:GetFullName()==key.name end
+    local function path(v) return valid(v) and v:GetFullName():match("^[^ ]+ (.+)$") or nil end
+    local function text(v) return type(v)=="string" and v or v:ToString() end
+    local function integer(v,minimum,maximum)
+        assert(type(v)=="number" and v==v and v==math.floor(v) and v>=minimum and v<=maximum,"Invalid Practice integer")
+        return v
+    end
+    local function actorIn(v,world)
+        return valid(v) and not v:IsActorBeingDestroyed() and same(v:GetWorld(),world)
+    end
+    local function typeIs(v,name) return valid(v) and v:IsA(findStatic("/Script/Prometheus."..name)) end
+    local function ready(pawn) return valid(pawn) and pawn:IsFullyInitialized() and not pawn:IsDead() end
+    local function levelBounds(ps)
+        -- Level/GetCharacterLevel and LevelCap are progression points. Native
+        -- DetermineLevelMilestonesGained divides them by LevelMilestone for the
+        -- displayed level. StartingLevel is initial progression, not a lower bound
+        -- (shipping Practice starts at 100 points with StartingLevel=600).
+        local maximum=integer(ps:GetMaxCharacterLevel(),1,2147483647)
+        local milestone=integer(ps.LevelMilestone,1,2147483647)
+        local raw=integer(ps:GetCharacterLevel(),0,maximum)
+        local displayedMaximum=integer(math.floor(maximum/milestone),0,1000)
+        return 0,displayedMaximum,math.floor(raw/milestone),raw,maximum,milestone
+    end
+    local function owned(ps,controller,pawn,world,authority)
+        assert(actorIn(ps,world) and actorIn(controller,world) and actorIn(pawn,world)
+            and typeIs(ps,"PMPlayerState") and typeIs(pawn,"PMCharacter")
+            and same(ps:GetOwner(),controller) and same(controller.PlayerState,ps)
+            and same(controller:K2_GetPawn(),pawn) and same(ps:GetPawn(),pawn)
+            and same(pawn.PlayerState,ps) and same(pawn:GetController(),controller),"Practice target ownership changed")
+        if authority then assert(ps:HasAuthority() and controller:HasAuthority() and pawn:HasAuthority(),"Practice target is not authoritative") end
+    end
+
     nextSession=nextSession+1
     local tokenPrefix="target_"..nextSession.."_"
     local self={generation=0,tokens={},nextToken=0,stopped=false,pending=nil,busy=false,nextSelection=0}

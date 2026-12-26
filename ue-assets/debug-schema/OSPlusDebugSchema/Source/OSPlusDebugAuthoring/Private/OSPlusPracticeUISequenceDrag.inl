@@ -289,7 +289,11 @@ bool Build(UWidgetBlueprint* P,UWidgetBlueprint* R,FString& Errors)
         G.Lit(Click,TEXT("Action"),TEXT("1"));
         G.Link(G.Get(TEXT("RowIndex")),G.Pin(Click,TEXT("Index")));
         G.Link(G.Get(TEXT("RowGeneration")),G.Pin(Click,TEXT("Generation")));
-        Accept(G,G.Chain(Hit->GetThenPin(),Click),Release->GetReturnValuePin());
+        // PreviewMouseDown captures the header. Only a completed click passes
+        // this release branch. A drag or release outside the row stays silent.
+        auto* Cue=G.Own(PracticeFeedback::Endpoint);
+        G.Lit(Cue,TEXT("Cue"),TEXT("2"));
+        Accept(G,G.Chain(G.Chain(Hit->GetThenPin(),Cue),Click),Release->GetReturnValuePin());
         if(!Check(G,Errors))return false;
     }
     {

@@ -34,8 +34,13 @@ MODEL.ServicesSubsystem=OWNER;GROUP_MODEL.ServicesSubsystem=OWNER
 OWNER.MatchmakingModel=MODEL; OWNER.GroupModel=GROUP_MODEL
 function MODEL:GetCachedMatchmakingStatusV2(a,b)
  a.WasCached=STATUS_CACHED
- local value={State=STATES.state,Queued={Queue=STATES.queue}}
- if NESTED then b.MatchmakingStatus=value else a.State=value.State;a.Queued=value.Queued end
+ local value={State=STATES.state,Idle={Timestamp=STAMP or 'idle'},Queued={Queue=STATES.queue,Timestamp=STAMP or 'queued'}}
+ if NESTED then b.MatchmakingStatus=value else a.State=value.State;a.Queued=value.Queued;a.Idle=value.Idle end
+end
+function MODEL:GetMatchmakingStatusV2(a,b)
+ CALLS.read=(CALLS.read or 0)+1
+ if REFUSE then error('offline')end
+ a.WasSent=true
 end
 function GROUP_MODEL:GetCachedGroupStatusV2(a,b)
  a.WasCached=GROUP_CACHED;a.IsInGroup=true;a.InGroup={Group=GROUP}
@@ -51,6 +56,11 @@ UI_LIBRARY=obj('ui-accessor')
 function UI_LIBRARY:GetUISubsystem(world)assert(world==WORLD);return UI_SUBSYSTEM end
 function UI_LIBRARY:GetUIDataModel(world)assert(world==WORLD);return UI_MODEL end
 function UI:GetMatchmakingState()return STATES.ui_state end
+UI.IntendedRole=2
+function UI:SetPreferredRole(role)
+ CALLS.role=role
+ if not DELAY_ROLE then self.IntendedRole=role end
+end
 function UI:QueueForGameMode(mode)CALLS.start=CALLS.start+1;CALLS.target=mode.row.id;if REQUEST_THROW then error('native refused')end end
 function UI:Unqueue()CALLS.stop=CALLS.stop+1;if REQUEST_THROW then error('native refused')end end
 function mode(id,title,order)
@@ -72,11 +82,109 @@ function StaticFindObject(path)
  error('Unapproved native lookup '..path)
 end
 function state(number,queue)STATES.state=number;STATES.ui_state=number;STATES.queue=queue or '' end
+function sync(where)
+ Q.sync(WORLD,PC,PLAYER,STATES.state,STATES.queue,STAMP or 'live',MODEL,where or 'practice')
+end
 function rejected(fn) local ok=pcall(fn);assert(not ok,'expected refusal');assert(CALLS.start==0 and CALLS.stop==0)end
 CALLBACKS={context=function()return CTX end,valid=function(value)return value and value.alive~=false end,
  clock=function()return NOW end,readMode=function(ctx,value)if ON_READ then ON_READ(value)end;return value.row end,log=function()end}
 '''
 CASES = {
+    "a synchronous role update allows immediate search without waiting a pump": """
+        local s=Q.setRole('forward')
+        assert(not s.busy and s.role=='forward' and UI.IntendedRole==0)
+        Q.request('queue:ranked');assert(CALLS.start==1 and CALLS.role==0)
+    """,
+    "queued service with reset UI refreshes once and waits for agreement": """
+        state(2,'queue:ranked');sync();WORLD.name='atlas';STATES.ui_state=1
+        sync();sync();assert(CALLS.read==1 and not Q.tick().can_control)
+        rejected(Q.cancel);STATES.ui_state=2;assert(Q.tick().can_control)
+    """,
+    "exit immediately after queue click uses a read, never a repeat start": """
+        Q.request('queue:ranked');Q.stop('explicit Practice exit')
+        STAMP='';sync('home');assert(CALLS.read==1 and CALLS.start==1 and CALLS.stop==0)
+        STAMP='idle';sync('home');assert(Q.homeReady(WORLD,1))
+    """,
+    "a confirmed search survives exit before the next maintenance tick": """
+        Q.request('queue:ranked');state(2,'queue:ranked');assert(not Q.tick().busy)
+        Q.stop('explicit Practice exit');state(1);STAMP='';sync('home')
+        assert(CALLS.read==1 and CALLS.start==1 and not Q.homeReady(WORLD,1))
+    """,
+    "a new party or official match retires the old search": """
+        state(2,'queue:ranked');sync();Q.stop('handoff',true)
+        state(1);STAMP='';sync('home');assert(not CALLS.read and Q.homeReady(WORLD,1))
+    """,
+    "stop with a stalled poll checks status before the operation times out": """
+        state(2,'queue:ranked');sync();Q.cancel();sync();assert(not CALLS.read)
+        NOW=103;sync();sync();assert(CALLS.read==1 and CALLS.stop==1)
+        state(1);STAMP='cancelled';sync();assert(not Q.tick().busy)
+        NOW=200;sync();assert(CALLS.read==1 and CALLS.start==0)
+    """,
+    "a stale role cannot reach a start or a replacement": """
+        ON_READ=function()UI.IntendedRole=1 end;rejected(function()Q.request('queue:ranked')end)
+        ON_READ=nil;state(2,'queue:3v3');Q.request('queue:ranked');state(1);UI.IntendedRole=2
+        assert(Q.tick().error=='replacement_unavailable' and CALLS.start==0 and CALLS.stop==1)
+    """,
+    "fresh status cancels the previous outage backoff before new travel": """
+        state(2,'queue:ranked');sync();state(1);STAMP=''
+        for i=1,5 do NOW=NOW+31;sync()end
+        STAMP='recovered';state(2,'queue:ranked');sync()
+        state(1);STAMP='';sync();assert(CALLS.read==6)
+    """,
+    "native role is read and selected independently of a search": """
+        assert(Q.tick().role=='flex' and Q.snapshot().can_role)
+        for role,n in pairs({forward=0,goalie=1,flex=2})do
+            Q.setRole(role);local s=Q.tick()
+            assert(UI.IntendedRole==n and s.role==role and not s.busy)
+        end
+        rejected(function()Q.setRole('striker')end)
+    """,
+    "guest preference is personal and does not grant queue authority": """
+        PLAYER='player-2';CTX.role='guest';PC.authority=false
+        assert(Q.tick().can_role and not Q.snapshot().can_control)
+        DELAY_ROLE=true;local s=Q.setRole('goalie')
+        assert(s.pending=='role' and s.target=='goalie' and s.busy and CALLS.role==1)
+        assert(Q.tick().busy);UI.IntendedRole=1;assert(not Q.tick().busy)
+        rejected(function()Q.request('queue:3v3')end)
+    """,
+    "role unavailable on queued, changed world, invalid enum and handoff": """
+        UI.IntendedRole=99;assert(not Q.tick().can_role);rejected(function()Q.setRole('flex')end)
+        UI.IntendedRole=1;DELAY_ROLE=true;Q.setRole('forward');CTX.revision=8
+        assert(Q.tick().error=='context_changed')
+        state(2,'queue:ranked');assert(not Q.tick().can_role);rejected(function()Q.setRole('flex')end)
+        state(3);assert(Q.tick().handoff);state(1);rejected(function()Q.setRole('forward')end)
+    """,
+    "travel reset waits for fresh status and native cancellation": """
+        NESTED=true;state(2,'queue:ranked');sync();Q.tick();NOW=105
+        STAMP='';state(1);sync('travel');assert(not CALLS.read)
+        WORLD.name='atlas';sync();sync();local _,s=Q.catalog()
+        assert(CALLS.read==1 and s.recovering and s.busy and not s.can_control)
+        rejected(function()Q.request('queue:3v3')end);rejected(function()Q.setRole('forward')end)
+        NOW=109;STAMP='fresh';state(2,'queue:ranked');sync();s=Q.tick()
+        assert(s.elapsed==9 and not s.busy and s.can_control)
+        Q.cancel();state(1);STAMP='cancelled';sync();assert(not Q.tick().busy)
+        NOW=200;sync();assert(CALLS.read==1 and CALLS.stop==1 and CALLS.start==0)
+    """,
+    "placeholder Idle cannot complete replacement, even before next maintenance": """
+        state(2,'queue:3v3');sync();Q.request('queue:ranked');STAMP='';state(1)
+        Q.tick();assert(CALLS.start==0 and CALLS.stop==1)
+        STAMP='response';sync();Q.tick();assert(CALLS.start==1)
+    """,
+    "read errors back off and recovery dies on assignment or identity change": """
+        state(2,'queue:ranked');sync();state(1);STAMP='';REFUSE=true
+        for i=1,20 do sync()end;assert(CALLS.read==1 and Q.tick().recovering)
+        NOW=150;sync();assert(CALLS.read==2)
+        PLAYER='player-2';NOW=200;sync();assert(CALLS.read==2 and not Q.tick().recovering)
+        STAMP='queued';state(2,'queue:ranked');sync();state(3);Q.tick()
+        state(1);STAMP='';NOW=300;sync();assert(CALLS.read==2)
+    """,
+    "Home service polling is untouched until practice travel": """
+        state(2,'queue:3v3');sync('home');NOW=200;sync('home');assert(not CALLS.read)
+        sync('travel');sync();assert(CALLS.read==1)
+        NOW=201;sync();assert(CALLS.read==1)
+        STAMP='new';NOW=210;sync();NOW=214;sync();assert(CALLS.read==1)
+        NOW=240;sync();assert(CALLS.read==2)
+    """,
     "mismatched UI status never advertises controls": "STATES.ui_state=3;assert(not Q.tick().can_control);local _,s=Q.catalog();assert(not s.can_control)",
     "retired active revision never advertises controls on Idle": "state(3);Q.tick();state(1);local s=Q.tick();assert(s.handoff and not s.can_control);local rows,r=Q.catalog();assert(#rows==0 and r.handoff and not r.can_control)",
     "menu read advances to assigned before group is invalidated": "ON_READ=function()state(3);GROUP_CACHED=false end;local rows,s=Q.catalog();assert(#rows==0 and s.handoff and not s.can_control and not s.busy and Q.handingOff(7) and not Q.handingOff(8))",
@@ -234,12 +342,16 @@ function RegisterHook(name,pre,post)
  return 10,11
 end
 ROUTER=obj('OdyUIRouter /Router');LIVE['/Router']=ROUTER
-TOP=HUB
+-- Home remains the active page. The native search timer lives on a
+-- separate modal stack and can stay AnimatingIn for the whole search.
+PAGE=HUB
+TOP=nil
 function ROUTER:GetOwningPlayer()return self.owner or PC end
 function ROUTER:GetWorld()return WORLD end
-function ROUTER:GetTopOfStack(includeModal)
- assert(includeModal==true)
+function ROUTER:GetTopOfStack(modal)
+ assert(type(modal)=='boolean')
  CALLS.top=CALLS.top+1
+ if not modal then return PAGE end
  return TOP
 end
 local routerDefault=obj('OdyUIRouter /Script/OdyUI.Default__OdyUIRouter')
@@ -252,7 +364,8 @@ LIVE['/Script/OdyUI.OdyUIRouter:GetUIRouter']=setmetatable(obj('GetUIRouter'),{
 })
 function display(menu,value)
  local old=menu.DisplayState;menu.DisplayState=value
- if value==2 then TOP=menu elseif TOP==menu then TOP=HUB end
+ if menu==HUB then PAGE=value==2 and HUB or nil
+ elseif value==1 or value==2 then TOP=menu elseif TOP==menu then TOP=nil end
  assert(HOOKS[EVENT],'missing menu display hook')(ROUTER,menu,old,value)
 end
 function nativeMenu(class,path)
@@ -267,9 +380,9 @@ function nativeMenu(class,path)
  end
  return m
 end
-function showBanner()
+function showBanner(value)
  local m=nativeMenu('WBP_MatchmakingStatusModal_C','/Status')
- display(m,2)
+ display(m,value or 2)
  return m
 end
 function modeMenu(path)
@@ -372,9 +485,10 @@ practiceUI={inputBlocked=function()return BLOCKED end,readQueueMode=CALLBACKS.re
 HOME_CODE = (
     """local state={stage='home',revision=7};local queue=Q;local BRIDGE='bridge';local MAP='Practice'
 local helperLaunched=true
+M.findStatic=StaticFindObject
 """
     + between("local function unwrap(value)", "local function context()")
-    + between("local function serviceState(world)", "local function loadAsset(assetPath)")
+    + between("local function serviceState(", "local function loadAsset(assetPath)")
     + "local party=readParty(WORLD,SERVICES)\n"
     + between("local function seedHost(", "local function readyPawn(")
     + between("local function beginTravel(role", "local function progress(transport)")
@@ -390,6 +504,45 @@ guest=function()PLAYER='player-2';party=readParty(WORLD,SERVICES);HELPER='join_r
 ready=function()return state.requested end}"""
 )
 HOME_CASES = {
+    "Home UI router can lag a complete pump after exit": """
+        sync();Q.stop('explicit Practice exit');ROUTER.owner=obj('retiring')
+        function HUB:ShowMatchmakingStatusModal()CALLS.shown=(CALLS.shown or 0)+1 end
+        P.tick();assert(not CALLS.shown)
+        ROUTER.owner=nil;P.tick();P.tick();assert(CALLS.shown==1)
+    """,
+    "queued leader with immediate entry cover remembers the search": """
+        P.tick();COVER=true;P.press();assert(CALLS.travel==1)
+        state(1);STAMP='';sync('travel');sync()
+        assert(CALLS.read==1 and not Q.homeReady(WORLD,1))
+    """,
+    "queued guest with immediate entry cover remembers the search": """
+        P.guest();COVER=true;P.tick();assert(CALLS.join==1)
+        state(1);STAMP='';sync('travel');sync()
+        assert(CALLS.read==1 and not Q.homeReady(WORLD,1))
+    """,
+    "return respects an open social modal and existing native banner": """
+        sync();Q.stop('explicit Practice exit')
+        local social=nativeMenu('Friends_C','/Friends');display(social,2)
+        function HUB:ShowMatchmakingStatusModal()CALLS.shown=true end
+        P.tick();assert(TOP==social and not CALLS.shown)
+        display(social,0);local banner=showBanner();P.tick()
+        assert(TOP==banner and not CALLS.shown)
+    """,
+    "exit rechecks empty cache at Home and restores native controls only once": """
+        state(2,MATCH);sync();Q.stop('explicit Practice exit')
+        state(1);STAMP='';P.tick();P.tick()
+        assert(CALLS.read==1 and not HOME)
+        function HUB:ShowMatchmakingStatusModal()CALLS.shown=(CALLS.shown or 0)+1;self.ActiveMatchmakingStatusModal=showBanner()end
+        STAMP='recovered';state(2,MATCH);P.tick();P.tick()
+        assert(CALLS.shown==1 and TOP==HUB.ActiveMatchmakingStatusModal)
+    """,
+    "a closing native banner must finish before Home can restore the timer": """
+        state(2,MATCH);sync();Q.stop('explicit Practice exit')
+        local old=showBanner();HUB.ActiveMatchmakingStatusModal=old;display(old,3)
+        function HUB:ShowMatchmakingStatusModal()CALLS.shown=(CALLS.shown or 0)+1;self.ActiveMatchmakingStatusModal=showBanner()end
+        P.tick();assert(not CALLS.shown)
+        display(old,0);P.tick();P.tick();assert(CALLS.shown==1)
+    """,
     "queued Home mounts once and fits above Play": """
         P.tick();assert(HOME and HOME.parent==HUB.UIContainer and HOME.visibility==4 and HOME.pt==false)
         assert(SLOT.auto==false and SLOT.offsets.Left==-62 and SLOT.offsets.Top==-474
@@ -463,6 +616,60 @@ HOME_CASES = {
         assert(CALLS.starts==1 and CALLS.travel==1 and STATES.queue==MATCH)
         assert(CALLS.closed==0 and TOP==banner and banner.DisplayState==2)
     """,
+    "Ranked from Home leaves the visible timer AnimatingIn through both clicks": """
+        state(1);P.tick();local before=HOME
+        state(2,'queue:ranked:3v3');local banner=showBanner(1)
+        assert(Q.takeHomeIntent());P.tick();assert(HOME~=before and not HUB.ActiveMatchmakingStatusModal)
+        NOW=105;P.tick();assert(TOP==banner and PAGE==HUB and banner.DisplayState==1)
+        local tile=HOME;P.press(tile);assert(P.ready() and CALLS.starts==1)
+        COVER=true;P.press(tile);P.tick()
+        assert(CALLS.starts==1 and CALLS.travel==1 and CALLS.closed==0)
+        assert(TOP==banner and STATES.queue=='queue:ranked:3v3')
+    """,
+    "timer in AnimatingIn state permits one launch after returning from Practice": """
+        sync();Q.stop('explicit Practice exit')
+        local banner=showBanner(1);function HUB:ShowMatchmakingStatusModal()CALLS.shown=true end
+        P.tick();P.tick();COVER=true;P.press(HOME)
+        assert(CALLS.travel==1 and CALLS.starts==1 and not CALLS.shown and TOP==banner)
+    """,
+    "finishing a passive timer animation between click and pump preserves the click": """
+        local banner=showBanner(1);P.tick();request(HOME);display(banner,2);P.tick()
+        assert(CALLS.starts==1 and CALLS.closed==0 and TOP==banner)
+    """,
+    "the native timer can be replaced between the click and the next pump": """
+        P.tick();local old=showBanner(1);request(HOME);display(old,0)
+        local current=showBanner(1);P.tick();assert(CALLS.starts==1 and TOP==current)
+    """,
+    "the practice badge only defers to a timer owned by the current field": """
+        P.active();local timer=showBanner(1);assert(Q.tick().nativeBanner)
+        timer.world=obj('old');assert(not Q.tick().nativeBanner)
+        timer.world=nil;display(timer,2);assert(Q.tick().nativeBanner)
+        display(timer,3);assert(not Q.tick().nativeBanner)
+    """,
+    "an empty modal stack does not grant access to a background Home page": """
+        P.tick();PAGE=nil;P.press(HOME);PAGE=HUB;P.tick();assert(not P.ready())
+        P.press(HOME);assert(CALLS.starts==1)
+    """,
+    "timer animation cannot revive a click interrupted by another menu": """
+        local banner=showBanner(1);P.tick();request(HOME)
+        local social=nativeMenu('WBP_SocialModal_C','/Social')
+        display(social,2);display(social,0);display(banner,2);P.tick();P.tick()
+        assert(not P.ready() and CALLS.starts==0)
+    """,
+    "timer cannot authorize a click through a different page": """
+        P.tick();showBanner(2);PAGE=nativeMenu('WBP_OtherPage_C','/OtherPage')
+        P.press(HOME);PAGE=HUB;P.tick();assert(CALLS.starts==0)
+    """,
+    "an entering timer belongs to the same player, world and active search": """
+        P.tick();local b=showBanner(1);b.owner=obj('other');P.press(HOME)
+        b.owner=nil;b.world=obj('other');P.press(HOME)
+        b.world=nil;state(1);P.tick();P.press(HOME)
+        assert(CALLS.starts==0 and not P.ready())
+    """,
+    "match found while the timer is entering supersedes the click": """
+        P.tick();showBanner(1);request(HOME);state(3);P.tick()
+        assert(not P.ready() and CALLS.starts==0 and CALLS.travel==0)
+    """,
     "the search banner is never interpreted as the mode picker": """
         P.tick();local button=showMode();request(button);local banner=showBanner()
         P.tick();assert(not P.ready() and TOP==banner and CALLS.closed==0)
@@ -471,7 +678,8 @@ HOME_CASES = {
     "a hidden or foreign search banner cannot authorize Home input": """
         P.tick();local banner=showBanner();banner.owner=obj('other');P.press(HOME)
         banner.owner=nil;banner.world=obj('other');P.press(HOME)
-        banner.world=nil;banner.DisplayState=1;P.press(HOME)
+        banner.world=nil;banner.DisplayState=3;P.press(HOME)
+        banner.DisplayState=0;P.press(HOME)
         banner.DisplayState=2;P.tick();assert(CALLS.starts==0 and CALLS.closed==0 and not P.ready())
     """,
     "a real modal blocks queued Home even when the status banner would allow it": """

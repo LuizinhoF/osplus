@@ -21,6 +21,133 @@ local function getAssetRegistryHelpers()
     return cachedAssetRegistryHelpers
 end
 
+-- OSPlus_UIFeedback(Cue) is shared by the two cooked UIs. UE4SS registers
+-- short event names globally, so the base mod owns the only listener.
+local uiEvents = {
+    "ui_button_generic_hover", "ui_button_genericsmall", "ui_button_genericselect",
+    "ui_button_genericdeselect", "ui_button_genericclose", "ui_button_characterselect",
+    "ui_button_gamemodeopen", "ui_button_textbutton_hover", "ui_practice_reset",
+    "ui_practice_core_spawn", "ui_practice_enemy_spawn", "ui_practice_enemy_despawn",
+    "ui_button_generic",
+}
+local uiPaths = {}
+for id, name in ipairs(uiEvents) do uiPaths[id] = "/Game/WwiseAudio/Events/ui/" .. name .. "." .. name end
+local uiClasses = {
+    WBP_PracticePicker_C=true, WBP_PracticeTile_C=true, WBP_PracticeSequenceRow_C=true,
+    WBP_PracticeHomeHint_C=true, WBP_PracticeHotkeySettings_C=true,
+    WBP_OSPlusEmoteTile_C=true, WBP_OSPlusEmoteLoadout_C=true,
+    WBP_OSPlusFilterChip_C=true, WBP_OSPlusSlotPickerCard_C=true, WBP_OSPlusEquippedSlot_C=true,
+}
+local emoteButtons = {
+    WBP_OSPlusEmoteTile_C="TileButton", WBP_OSPlusEquippedSlot_C="TileButton",
+    WBP_OSPlusSlotPickerCard_C="HitButton", WBP_OSPlusFilterChip_C="Button_41",
+}
+local function valid(object) return object and object:IsValid() end
+local function same(a,b) return valid(a) and valid(b) and a:GetAddress()==b:GetAddress() end
+local function alive(object)
+    return valid(object) and StaticFindObject("/Script/Engine.KismetSystemLibrary:IsValid")(
+        UEHelpers.GetKismetSystemLibrary(),object)==true
+end
+local function isEvent(object,id)
+    return alive(object) and object:GetFullName()=="AkAudioEvent " .. uiPaths[id]
+end
+local function refValue(ref)
+    -- A reflected array can yield a RemoteUnrealParam or a direct UObject.
+    local ok,value = pcall(function() return ref:get() end)
+    return ok and value or ref
+end
+
+-- Resolve one event per Home tick. Keep the small, fixed set alive across
+-- travel via the game's GC ledger. Never keep UObject wrappers in Lua.
+local function prepareEvent(id)
+    local instance = UEHelpers.GetGameViewportClient().GameInstance
+    if not alive(instance) then return end
+    local event = StaticFindObject(uiPaths[id])
+    if not valid(event) then
+        event = getAssetRegistryHelpers():GetAsset({
+            PackageName=UEHelpers.FindOrAddFName("/Game/WwiseAudio/Events/ui/" .. uiEvents[id]),
+            AssetName=UEHelpers.FindOrAddFName(uiEvents[id]),
+        })
+    end
+    if not isEvent(event,id) or not same(instance,UEHelpers.GetGameViewportClient().GameInstance) then return end
+    local refs = instance.ReferencedObjects
+    local count = refs:GetArrayNum()
+    if count < 0 or count >= 4096 then return end
+    for i=1,count do
+        if same(refValue(refs[i]),event) then return true end
+    end
+    refs[count+1] = event
+    return refs:GetArrayNum()==count+1 and same(refValue(refs[count+1]),event)
+end
+local registered = false
+local nextEvent, prepared = 1, 0
+function M.prepareUI()
+    if nextEvent > #uiEvents or not registered then return true end
+    local ok,retained = pcall(prepareEvent,nextEvent)
+    if ok and retained then prepared = prepared+1 end
+    nextEvent = nextEvent + 1
+    if nextEvent > #uiEvents then
+        log.log(("[UI] Native feedback prepared %d/%d"):format(prepared,#uiEvents))
+    end
+    return nextEvent > #uiEvents
+end
+
+local lastSound, lastEquip, equipOwner = -1, -1, nil
+local function postUI(id,widget)
+    if id=="select" then id=3 end
+    if not uiPaths[id] or id==13 or not alive(widget) then return false end
+    local class = widget:GetClass():GetFName():ToString()
+    if not uiClasses[class] or (id>=9 and class~="WBP_PracticePicker_C") then return false end
+    local now = os.clock()
+    local hover = id==1 or id==8
+    if hover and now-lastSound < 0.065 then return false end
+    if id<=8 and not widget:GetIsEnabled() then return false end
+    if hover and emoteButtons[class] then
+        local button = widget[emoteButtons[class]]
+        if not alive(button) or not button:GetIsEnabled() or not button:IsHovered() then return false end
+    end
+    local pc = widget:GetOwningPlayer()
+    local world = UEHelpers.GetGameViewportClient():GetWorld()
+    if not alive(pc) or not pc:IsLocalController() or not same(world,widget:GetWorld())
+        or not same(world,pc:GetWorld()) then return false end
+
+    if hover and StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):IsDragDropping() then return false end
+    -- Swapping slots writes two assignments synchronously for one gesture.
+    local equip = id==3 and class=="WBP_OSPlusEmoteLoadout_C"
+    if equip and equipOwner==widget:GetAddress() and now-lastEquip < 0.020 then return false end
+
+    -- Input callbacks only look up resident objects. Fall back before posting,
+    -- never retry a post based on its playing ID (a cue may already be audible).
+    local event = StaticFindObject(uiPaths[id])
+    if not isEvent(event,id) then
+        id = hover and (id==1 and 8 or 1) or 13
+        event = StaticFindObject(uiPaths[id])
+        if not isEvent(event,id) then return false end
+    end
+    local ak = StaticFindObject("/Script/AkAudio.Default__AkGameplayStatics")
+    if not valid(ak) then return false end
+    ak:PostGlobalEventFromAkStatics(event)
+    lastSound = now
+    if equip then lastEquip, equipOwner = now, widget:GetAddress() end
+    return true
+end
+
+function M.playUI(cue,widget)
+    local ok,played = pcall(postUI,cue,widget)
+    return ok and played==true
+end
+
+local function onFeedback(context,cue)
+    postUI(type(cue)=="number" and cue or cue:get(),context:get())
+end
+function M.initUIAudio()
+    if registered then return end
+    registered = pcall(RegisterCustomEvent,"OSPlus_UIFeedback",function(context,cue)
+        pcall(onFeedback,context,cue)
+    end)
+    if not registered then log.log("[UI] Native audio feedback unavailable") end
+end
+
 function M.findAsset(assetPath)
     local assetName = assetPath:match("[^/]+$")
 

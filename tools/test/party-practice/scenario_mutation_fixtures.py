@@ -23,7 +23,7 @@ def function(name, local=False):
     end = re.search(r'^(?:local )?function ', SOURCE[begin + 1:], re.M)
     return SOURCE[begin:begin + 1 + end.start()] if end else SOURCE[begin:]
 
-NAMES = ('setupHeld', 'requireSetupReleased', 'queueRequest', 'queueCancel', 'spawnCore',
+NAMES = ('setupHeld', 'queueChanging', 'requireSetupReleased', 'queueRequest', 'queueCancel', 'spawnCore',
          'chooseCharacter', 'chooseMap', 'chooseAwakening', 'restoreAwakenings', 'swapTeam',
          'setupAction', 'chooseBotCharacter', 'botRuleAction', 'prepareBotSpawn', 'spawnBot', 'progressBotSpawn',
          'prepareSetupChange', 'finishSetupChange', 'hotkeyContext', 'hotkeyAction', 'exit')

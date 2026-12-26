@@ -690,6 +690,16 @@ local function onEmoteEquipRequestedFire(...)
         return
     end
 
+    -- One cue per accepted assignment. Older widget packages already play
+    -- their own equip sound. Never couple the slot refresh to audio.
+    if key == activeWidgetKey then
+        pcall(function()
+            if isValidObj(StaticFindObject(OSPLUS_WIDGET_CLASS_PATH .. ":OSPlus_UIFeedback")) then
+                require("assets").playUI("select", widget)
+            end
+        end)
+    end
+
     -- Refresh equipped row by re-pushing context. The catalog's
     -- ReactionsByCharacterId entry now reflects the new assignment, so a
     -- fresh lookup gives the widget current data without per-slot mutation.

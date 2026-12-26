@@ -1,11 +1,15 @@
 -- Official queue controls for an admitted private Practice session. Native
 -- matchmaking owns availability, acceptance, errors and eventual match travel.
--- Only the current native party leader can issue actions. A queue replacement
--- is Stop -> observed Idle -> one fresh validated Start, never two Starts.
+-- Each member owns their preferred role. Only the leader can change searches.
+-- Replace via Stop -> observed Idle -> one freshly validated Start.
 -- BP reads Ody bindings into scalar snapshots; Lua never copies their hidden
 -- live storage. Pending operations retain only scalar session/mode identities.
 local M, provider = {}, nil
 local pending, latest, lastError
+local search, visibleBanner
+-- ECharacterRole on PMMatchmakingUIData, shared with the native mode picker.
+local roleIndex = {forward=0, goalie=1, flex=2}
+local roleName = {[0]="forward", [1]="goalie", [2]="flex"}
 local generation, retiredRevision = 0, nil
 local TIMEOUT = 20
 local SERVICES = "/Script/Prometheus.Default__PMServicesSubsystem"
@@ -65,9 +69,62 @@ local function current()
     return ctx, library, model, uiData(ctx.world)
 end
 
+-- Map travel can replace a real Queued response with a synthetic Idle
+-- (empty Timestamp) and stop the native status poll. Keep only scalar
+-- evidence across worlds. A read can repair native bindings, never synthesize
+-- a search, issue a second Start, or decide whether a match is accepted.
+local function recovering(state, stamp)
+    return search ~= nil and search.practice and state == 1 and stamp == ""
+end
+local function rememberSearch(player, key, t)
+    if not search or search.player ~= player or search.mode ~= key then
+        search = {player=player, mode=key, since=t, last=t}
+    end
+end
+function M.sync(world, pc, player, state, mode, timestamp, model, location)
+    if search and search.player ~= player then search = nil end
+    if state ~= 1 and state ~= 2 then search = nil return end
+    local stamp, t = text(timestamp), now()
+    if state == 2 then
+        local key = id(mode)
+        if key == "queue:practice" then search = nil return end
+        rememberSearch(player,key,t)
+        if stamp ~= search.stamp then
+            search.stamp, search.last, search.delay, search.nextRead = stamp, t, nil, nil
+        end
+        if location ~= "home" then search.practice = true end
+    elseif not recovering(state, stamp) then
+        search = nil
+        return
+    end
+    if not search.practice then return end
+    search.recovering = state == 1
+    if location == "travel" or not valid(pc) or not pc:IsLocalController() then return end
+    local address = world:GetAddress()
+    if search.world ~= address or search.pc ~= pc:GetAddress() or search.location ~= location then
+        -- The status cache can survive while the UI and poller reset.
+        -- Only check for that disagreement on arrival in a stable world.
+        search.world, search.pc, search.location = address, pc:GetAddress(), location
+        search.restoreBanner = location == "home"
+        if state==2 and uiData(world):GetMatchmakingState()~=2 then search.last=t-15 end
+    end
+    -- A stale Queued branch can also survive travel. Leave a healthy
+    -- native poll alone. Back off on missing responses and service errors.
+    local stopping = pending and (pending.stage == "stopping" or pending.stage == "cancelling")
+    if (state == 2 and t-search.last < (stopping and 2 or 15)) or t < (search.nextRead or 0) then return end
+    search.delay = math.min(30, (search.delay or 2)*2)
+    search.nextRead = t + search.delay
+    local a, b = {}, {}
+    local ok = pcall(function() model:GetMatchmakingStatusV2(a,b) end)
+    if search and search.delay == 4 then
+        log("status refresh after travel sent=" .. tostring(ok and out(a,b,"WasSent") == true))
+    end
+end
+
 -- Both lobby buttons enter the same private session. Only the service
 -- owns the search. A selected mode is not a matchmaking request.
 function M.homeReady(world, matchmaking, mode)
+    if search and search.recovering then return false end
     if matchmaking ~= 1 and matchmaking ~= 2 then return false end
     if matchmaking == 2 and (not mode or id(mode) == "queue:practice") then return false end
     return uiData(world):GetMatchmakingState() == matchmaking
@@ -108,11 +165,19 @@ local function hintClass(world, pc)
 end
 local HUB, PICKER = "WBP_HomeHub_PC_C", "WBP_GameModeSelectModal_C"
 local BANNER = "WBP_MatchmakingStatusModal_C"
+-- The live Ranked timer stays AnimatingIn (1) even while its clock runs.
+-- This exception applies only to the passive timer, never to an input menu.
+local function timerPresent(state)
+    return state == 1 or state == 2
+end
 local wake, listening, refresh, relabel, discard
 local visibleHub, visiblePicker
 local function kind(widget) return widget:GetFullName():match("^(%S+) ") end
 local function owner(menu, world, pc)
     return valid(menu) and same(menu:GetWorld(), world) and same(menu:GetOwningPlayer(), pc)
+end
+local function ownedTimer(menu, world, pc)
+    return owner(menu, world, pc) and kind(menu) == BANNER and timerPresent(menu.DisplayState)
 end
 -- Never navigate or hold a router/menu from a display callback. Even a hide
 -- and reopen between consecutive ticks invalidates the earlier click.
@@ -121,6 +186,14 @@ local function displayChanged(_, raw, _, value)
     local ok, full = pcall(function() return menu:GetFullName() end)
     if not ok or type(full) ~= "string" then return end
     local name, menuPath = full:match("^(%S+) (.+)$")
+    if name == BANNER then
+        -- A passive timer transition does not navigate away from Home.
+        -- Drain a new queue state promptly so the idle button is replaced.
+        if timerPresent(tonumber(unwrap(value))) then visibleBanner = menuPath
+        elseif visibleBanner == menuPath then visibleBanner = nil end
+        wake = true
+        return
+    end
     -- A tutorial or social modal can come and go between two pumps.
     -- Invalidate any older intent without causing scans on unrelated events.
     if home then discard = true end
@@ -212,12 +285,14 @@ local function detachHome()
         removeButton(previous.picker)
     end
 end
-local function topMenu(world, pc)
+local function topModal(world, pc)
     local router = StaticFindObject("/Script/OdyUI.OdyUIRouter:GetUIRouter")(
         StaticFindObject("/Script/OdyUI.Default__OdyUIRouter"), world)
     assert(valid(router) and same(router:GetOwningPlayer(), pc), "Lobby router changed")
-    local top = router:GetTopOfStack(true)
-    if valid(top) then return top end
+    -- bModal selects a stack. An empty modal stack says nothing about
+    -- which page owns the controls underneath it.
+    local modal = router:GetTopOfStack(true)
+    return valid(modal) and modal or nil, router
 end
 local function surface(menu, world, pc, picker)
     if not owner(menu, world, pc) or (menu.DisplayState ~= 1 and menu.DisplayState ~= 2) then return end
@@ -345,11 +420,12 @@ local function consume(record, key, world, pc)
     resetButton(widget, provider.instance(world))
     if discard or menu.DisplayState ~= 2 or not liveOwner(world, pc)
         or not M.homeReady(world, record.state, record.mode) then return end
-    local top = topMenu(world, pc)
-    if not same(menu, top) then
-        -- The queued status banner itself is a high priority native modal.
-        if picker or top and not (record.state == 2 and kind(top) == BANNER
-            and owner(top, world, pc) and top.DisplayState == 2) then return end
+    local modal, router = topModal(world, pc)
+    if picker then
+        if not same(menu, modal) then return end
+    else
+        if not same(menu, router:GetTopOfStack(false)) then return end
+        if modal and not (record.state == 2 and ownedTimer(modal, world, pc)) then return end
     end
     -- A helper or context write failure rolls back state.requested in
     -- M.start. Keep both native parents and their buttons ready for retry.
@@ -357,10 +433,38 @@ local function consume(record, key, world, pc)
     if not ok then log("Free Practice launch failed: " .. tostring(started)) end
     if not ok or not started then return end
     detachHome()
-    if picker and same(menu, topMenu(world, pc)) and menu.DisplayState == 2 then menu:CloseSelf() end
+    if picker and same(menu, topModal(world, pc)) and menu.DisplayState == 2 then menu:CloseSelf() end
     return true
 end
+local function bannerVisible(world, pc)
+    if not visibleBanner then return false end
+    return ownedTimer(StaticFindObject(visibleBanner), world, pc)
+end
+local function restoreBanner(world, pc)
+    if not liveOwner(world,pc) or uiData(world):GetMatchmakingState() ~= 2 then return end
+    -- The Home world can become available a pump before its UI router
+    -- changes owners. Keep the request until the local hub is ready.
+    local ready, modal, router = pcall(topModal,world,pc)
+    if not ready then return end
+    if ownedTimer(modal,world,pc) or bannerVisible(world,pc) then search.restoreBanner=false return end
+    -- Wait for the player's hub. Never cover another modal or duplicate
+    -- a native banner which is still entering the stack.
+    if modal then return end
+    local hub = router:GetTopOfStack(false)
+    if not owner(hub,world,pc) or hub.DisplayState ~= 2 or not valid(surface(hub,world,pc,false)) then return end
+    local active = hub.ActiveMatchmakingStatusModal
+    if owner(active,world,pc) and active.DisplayState == 3 then return end
+    search.restoreBanner=false
+    if not owner(active,world,pc) or active.DisplayState == 0 then
+        hub:ShowMatchmakingStatusModal()
+    end
+end
 local function updateHome(world, pc, revision, group, matchmaking, mode, allowed)
+    if search and search.recovering then return detachHome() end
+    if allowed and matchmaking == 2 and search and search.restoreBanner and valid(pc) then
+        local ok = pcall(restoreBanner,world,pc)
+        if not ok and search then search.restoreBanner=false log("native queue banner unavailable") end
+    end
     if not allowed or (matchmaking ~= 1 and matchmaking ~= 2) or group.player ~= group.leader
         or not valid(pc) or world:GetFName():ToString() ~= "MainMenuMap" or valid(world.NetDriver)
         or matchmaking == 2 and (not mode or text(mode) == "queue:practice") then return detachHome() end
@@ -397,7 +501,7 @@ local function updateHome(world, pc, revision, group, matchmaking, mode, allowed
             local menu = visiblePicker and StaticFindObject(visiblePicker)
             if not owner(menu, world, pc) then
                 visiblePicker = nil
-                local top = topMenu(world, pc)
+                local top = topModal(world, pc)
                 menu = top and kind(top) == PICKER and top or nil
             end
             syncButton(home, "picker", world, pc, menu, translate)
@@ -432,7 +536,9 @@ local function status(model, ui)
     assert(type(state) == "number" and state >= 0 and state <= 5 and state % 1 == 0,
         "Matchmaking state unavailable")
     local queue = state == 2 and id(field(field(value, "Queued"), "Queue")) or ""
-    return {state=state, queue=queue, ui_state=ui:GetMatchmakingState()}
+    local stamp = state == 1 and text(field(field(value,"Idle"),"Timestamp"))
+    return {state=state, queue=queue, ui_state=ui:GetMatchmakingState(),
+        role=roleName[field(ui,"IntendedRole")], recovering=recovering(state,stamp)}
 end
 local function party(ctx, services)
     local model = services:GetGroupModel(ctx.world)
@@ -461,13 +567,15 @@ local function party(ctx, services)
     end
     assert(seen[player] and seen[leader], "Queue party identity mismatch")
     table.sort(members)
-    return {key=table.concat({groupId, leader, player, table.concat(members, ",")}, "|"),
+    return {key=table.concat({groupId, leader, player, table.concat(members, ",")}, "|"), player=player,
+        guest=ctx.role == "guest" and not ctx.pc:HasAuthority() and player ~= leader,
         can_control=ctx.role == "host" and ctx.pc:HasAuthority() and player == leader}
 end
-local function authorize(ctx, nativeParty, state)
+local function authorize(ctx, nativeParty, state, personal)
     assert(ctx.stage == "active" and not ctx.handoff, "Queue controls are unavailable during Practice transitions")
     assert(ctx.revision ~= retiredRevision, "This Practice session has handed off to an official match")
-    assert(nativeParty.can_control, "Only the native party leader can control matchmaking")
+    assert(nativeParty.can_control or personal and nativeParty.guest, "Only the native party leader can control matchmaking")
+    assert(not state.recovering, "Queue status is still updating")
     assert(state.state == 1 or state.state == 2, "An official match is already starting")
     assert(state.ui_state == state.state, "Queue status is still updating")
 end
@@ -516,16 +624,33 @@ local function matches(record, ctx, nativeParty)
     return record.revision == ctx.revision and record.world == ctx.world:GetAddress()
         and record.world_name == ctx.world:GetFullName() and record.pc == ctx.pc:GetAddress()
         and record.pc_name == ctx.pc:GetFullName() and record.party == nativeParty.key
-        and ctx.stage == "active" and not ctx.handoff and nativeParty.can_control
+        and ctx.stage == "active" and not ctx.handoff
+        and (nativeParty.can_control or record.stage == "role" and nativeParty.guest)
 end
 local function finish(reason)
     pending, lastError = nil, reason
     if reason then log("operation ended reason=" .. reason) end
 end
 local function publish(state, nativeParty)
-    local ready = (state.state == 1 or state.state == 2) and state.state == state.ui_state
+    local ready = not state.recovering and (state.state == 1 or state.state == 2) and state.state == state.ui_state
+    local elapsed, banner = 0, false
+    if state.state == 2 and nativeParty and state.queue ~= "queue:practice" then
+        -- A player can leave immediately after the search is confirmed,
+        -- before maintenance observes this particular Queued response.
+        local t = now()
+        rememberSearch(nativeParty.player,state.queue,t)
+        search.practice, search.recovering = true, false
+        elapsed = math.max(0,t-search.since)
+        if visibleBanner then
+            local ctx = provider.context()
+            banner = ctx and bannerVisible(ctx.world,ctx.pc) or false
+        end
+    end
     latest = {state=state.state, queue=state.queue, can_control=ready and nativeParty and nativeParty.can_control or false,
-        busy=pending ~= nil, pending=pending and pending.stage or "", target=pending and pending.target or "",
+        role=state.role, can_role=ready and state.state==1 and state.role~=nil and nativeParty
+            and (nativeParty.can_control or nativeParty.guest) or false,
+        recovering=state.recovering==true, elapsed=elapsed, nativeBanner=banner,
+        busy=pending ~= nil or state.recovering==true, pending=pending and pending.stage or "", target=pending and pending.target or "",
         error=lastError, handoff=state.state >= 3 or state.handoff == true}
     return M.snapshot()
 end
@@ -534,6 +659,7 @@ local function retired(ctx, state)
     -- connection goes away. Never re-enable the same Practice revision.
     if state.state < 3 and not ctx.handoff and retiredRevision ~= ctx.revision then return false end
     retiredRevision = ctx.revision
+    search = nil
     finish(nil)
     state.handoff = true
     return true
@@ -565,6 +691,25 @@ function M.catalog()
     for _, row in ipairs(rows) do row.equipped = state.state == 2 and state.queue == row.id end
     return rows, publish(state, nativeParty)
 end
+function M.setRole(role)
+    assert(not pending and roleIndex[role] ~= nil, "Unavailable role selection")
+    local ctx, services, model, ui = current()
+    local state, nativeParty = status(model,ui), party(ctx,services)
+    authorize(ctx,nativeParty,state,true)
+    assert(state.state == 1 and state.role, "Choose a role before searching")
+    lastError = nil
+    if state.role == role then return publish(state,nativeParty) end
+    local request = receipt(ctx,nativeParty,"role",role)
+    pending = request
+    local ok, problem = pcall(function() ui:SetPreferredRole(roleIndex[role]) end)
+    if pending ~= request then return M.snapshot() end
+    if not ok then finish("native_request_failed") error(problem) end
+    -- If the picker applied immediately, confirm through the current owner
+    -- so the player can click a mode without waiting for another pump.
+    -- A delayed preference still waits for observation on the next pump.
+    if field(ui,"IntendedRole")==roleIndex[role] then return M.tick() end
+    return publish(state,nativeParty)
+end
 function M.request(modeId)
     assert(not pending, "A queue operation is already pending")
     local operationGeneration = generation
@@ -585,10 +730,12 @@ function M.request(modeId)
     assert(operationGeneration == generation and same(ui, freshUi)
         and ctx.revision == freshCtx.revision and same(ctx.world, freshCtx.world) and same(ctx.pc, freshCtx.pc)
         and nativeParty.key == freshParty.key and state.state == freshState.state and state.queue == freshState.queue
+        and state.role == freshState.role
         and contains(freshUi, objects[modeId]), "Queue context changed during selection")
     lastError = nil
     if state.state == 2 and state.queue == modeId then return publish(state, nativeParty) end
     pending = receipt(ctx, nativeParty, state.state == 2 and "stopping" or "starting", modeId, state.queue)
+    pending.role, pending.player = state.role, nativeParty.player
     if state.state == 2 then
         log("replace requested target=" .. modeId)
         local ok, problem = pcall(function() ui:Unqueue() end)
@@ -630,7 +777,10 @@ local function observe()
         if not matches(pending, ctx, nativeParty) then finish("context_changed")
         elseif now() >= pending.deadline then finish("request_timeout")
         elseif state.state ~= 1 and state.state ~= 2 then finish("status_unavailable")
-        elseif state.ui_state ~= state.state then -- Native UI has not consumed the cache yet.
+        elseif state.recovering or state.ui_state ~= state.state then -- Wait for authoritative status.
+        elseif pending.stage == "role" then
+            if state.state ~= 1 then finish("queue_changed")
+            elseif state.role == pending.target then finish(nil) end
         elseif pending.stage == "starting" then
             if state.state == 2 then finish(state.queue ~= pending.target and "queue_changed" or nil) end
         elseif state.state == 2 then
@@ -652,7 +802,8 @@ local function observe()
                 assert(rows[modeId] and not rows[modeId].locked, "mode_unavailable")
                 assert(pending == request and matches(pending, freshCtx, freshParty) and same(ui, freshUi)
                     and freshCtx.revision ~= retiredRevision and contains(freshUi, objects[modeId])
-                    and freshState.state == 1 and freshState.ui_state == 1, "context_changed")
+                    and freshState.role == request.role
+                    and not freshState.recovering and freshState.state == 1 and freshState.ui_state == 1, "context_changed")
                 pending.stage, pending.deadline = "starting", now()+TIMEOUT
                 log("replacement start requested mode=" .. modeId)
                 freshUi:QueueForGameMode(objects[modeId])
@@ -661,7 +812,7 @@ local function observe()
             if not ok and pending == request then finish("replacement_unavailable") log("replacement blocked: " .. tostring(problem)) end
         end
     end
-    return publish(state, ctx.stage == "active" and nativeParty)
+    return publish(state, ctx.stage == "active" and nativeParty or nil)
 end
 function M.tick()
     local ok, result = pcall(observe)
@@ -672,8 +823,14 @@ function M.tick()
     publish({state=0, queue=""})
     error(result, 0)
 end
-function M.stop(reason)
+function M.stop(reason, forgetSearch)
     detachHome()
+    if forgetSearch then search = nil
+    elseif pending and pending.stage == "starting" then
+        -- Exiting immediately can retire the operation before the first
+        -- Queued event. Preserve only enough to request a read at Home.
+        search = {player=pending.player, mode=pending.target, practice=true, last=now(), since=now()}
+    end
     generation = generation+1
     pending, latest, lastError = nil, nil, nil
     if reason then log("local operation discarded reason=" .. tostring(reason)) end

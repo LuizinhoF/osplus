@@ -7,10 +7,11 @@ through **Free Practice** above the mode selector on Home, or beside the **Selec
 heading. The Home button stays available during an eligible search because
 the game disables its mode picker. Guests join the leader automatically.
 The normal Practice card, role, Play action and queue selection are unchanged.
-The HUD shows the current queue and offers Friends,
-resource actions, My striker and Set up. A confirmed search or cancel
-dismisses its queue panel. Native assignment takes priority over Practice
-entry, setup, switching queues and retrying.
+Choose **Goalie**, **Forward** or **Flex** in **Find match** before choosing
+a mode. During a search, open the queue badge to change or cancel the
+search. The panel closes when matchmaking confirms the change. The timer
+and cancel action remain available across map changes and on return to Home.
+Native assignment takes priority over entry, setup, queue changes and Retry.
 
 **My striker** groups character, level, team and awakenings. **Set up**
 groups the field, library and lineup. Native Esc settings retain programmable
