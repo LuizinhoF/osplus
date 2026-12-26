@@ -27,6 +27,38 @@ function arrayEqual(a,b)assert(#a==#b);for i=1,#a do assert(a[i]==b[i])end end
 '''
 
 CASES = {
+    'Octavia and Juno leave outlines and shadows to the game while keeping bodies, parts and effects': '''
+        for _,row in ipairs({
+            {'EDMOni', 'EDMOni_Default_Speaker', 'BassDrop', 62},
+            {'CleverSummoner', 'CleverSummoner_Blob_Default', 'FriendsCast', 56},
+        }) do
+            local id,part,effect,count=table.unpack(row)
+            local data='/Game/Prometheus/DataAssets/'
+            local char=data..'CharacterData/CD_'..id..'.CD_'..id
+            local skin=data..'SkinData/'..id..'/SD_'..id..'_Default.Default__SD_'..id..'_Default_C'
+            local paths,receipt=M.resolve(char,skin)
+            local set={}
+            for _,p in ipairs(paths) do set[p]=true end
+            local function has(dir,name)
+                return set['/Game/Prometheus/Characters/'..id..'/Default/'..dir..'/'..name..'.'..name]
+            end
+            local base='SK_'..id..'_Default'
+            assert(not has('Meshes',base..'_Outline') and not has('Meshes',base..'_Shadow'), id)
+            assert(has('Meshes',base) and has('Meshes','SK_'..part), id)
+            assert(has('VFX','NS_VFX_'..id..'_'..effect), id)
+            assert(#paths==count and receipt.pathCount==count, id)
+        end
+    ''',
+    'Rune gameplay shadow is still required': '''
+        local data='/Game/Prometheus/DataAssets/'
+        local char=data..'CharacterData/CD_ManipulatingMastermind.CD_ManipulatingMastermind'
+        local skin=data..'SkinData/ManipulatingMastermind/SD_ManipulatingMastermind_Default.SD_ManipulatingMastermind_Default'
+        local paths=M.resolve(char,skin)
+        for _,p in ipairs(paths) do
+            if p:match('%.SK_ManipulatingMastermind_Default_VFXShadow$') then return end
+        end
+        error('VFX shadow missing')
+    ''',
     'Mako first-use effects and primary assets are covered': '''
         local paths,r=M.resolve(CHARACTER,SKIN);local set={}
         for i,p in ipairs(paths)do assert(type(p)=='string');assert(not set[p]);set[p]=true
@@ -97,7 +129,8 @@ def runtime():
 def generator_case():
     # Complete minimal dump verifies the special bundle section, not a fake tag.
     missing_portrait = '/Game/Prometheus/UI/Art/Characters/Versus/T_UI_Portrait_Versus_Test_Base.T_UI_Portrait_Versus_Test_Base'
-    assets = [CHARACTER, SKIN, SKIN + '_C', '/Engine/A.A', '/Game/Icon-1.Icon-1']
+    outline = '/Game/Prometheus/Characters/Test/Default/Meshes/SK_Test_Outline.SK_Test_Outline'
+    assets = [CHARACTER, SKIN, SKIN + '_C', '/Engine/A.A', '/Game/Icon-1.Icon-1', outline]
     asset_section = '--- Begin CachedAssetsByObjectPath ---\n' + ''.join('\t' + path + '\n' for path in assets) + '--- End CachedAssetsByObjectPath ---\n'
     packages = {GENERATOR.package_path(path) for path in assets}
     text = asset_section + f'''--- Begin AssetTags ---
@@ -118,6 +151,7 @@ def generator_case():
     /Game/ServerOnly.ServerOnly
   Owner: {SKIN} BundleName: Client
     /Engine/A.A
+    {outline}
     {missing_portrait}
   Owner: {SKIN} BundleName: UI
     /Game/Icon-1.Icon-1
@@ -133,6 +167,12 @@ def generator_case():
         assert records[SKIN]['aliases'][2].endswith('.Default__SD_DrumOni_Default_C')
         assert records[SKIN]['excluded_portraits'] == [missing_portrait]
         assert missing_portrait not in records[SKIN]['paths']
+        assert outline in records[SKIN]['paths']  # Client-only paths still require warmup.
+        server = f'  Owner: {SKIN} BundleName: Server\n    {outline}\n'
+        with_server = text.replace('--- End AssetBundles', server + '--- End AssetBundles')
+        path.write_text(with_server, encoding='utf-8')
+        shared = GENERATOR.parse_dump(Path(directory), packages)
+        assert shared[SKIN]['native_skin_parts'] == [outline] and outline not in shared[SKIN]['paths']
         expected = GENERATOR.generate(records, 'a' * 64, 'b' * 64)
         assert GENERATOR.generate(dict(reversed(list(records.items()))), 'a' * 64, 'b' * 64) == expected
         path.write_text(text.replace('/Engine/A.A', '/Game/../Escape.Escape'), encoding='utf-8')
@@ -143,6 +183,8 @@ def generator_case():
         else:
             raise AssertionError('Unsafe native metadata was not rejected')
         for label, altered, altered_packages in (
+            ('native outline missing from pak', with_server, packages - {GENERATOR.package_path(outline)}),
+            ('native outline missing from registry', with_server.replace('\t' + outline + '\n', ''), packages),
             ('missing effect', text.replace(missing_portrait, '/Game/VFX/NS_Required.NS_Required'), packages),
             ('portrait has registry record', text.replace('--- Begin AssetTags ---', '\t' + missing_portrait + '\n--- Begin AssetTags ---').replace('--- End CachedAssetsByObjectPath ---\n', ''), packages),
             ('portrait has package', text, packages | {GENERATOR.package_path(missing_portrait)}),
@@ -168,15 +210,16 @@ def main():
             checks.append({'case': name, 'ok': True})
         except Exception as error:
             checks.append({'case': name, 'ok': False, 'error': str(error)})
+    name = 'generator checks shared skin meshes, removed portraits and missing required assets'
     try:
         generator_case()
-        checks.append({'case': 'generator omits only doubly absent UI portraits and rejects missing required assets', 'ok': True})
+        checks.append({'case': name, 'ok': True})
     except Exception as error:
-        checks.append({'case': 'generator omits only doubly absent UI portraits and rejects missing required assets', 'ok': False, 'error': str(error)})
+        checks.append({'case': name, 'ok': False, 'error': str(error)})
     if args.dump:
         lua = runtime()
         records = GENERATOR.parse_dump(args.dump)
-        native, active, bundle = {}, False, None
+        native, server, active, bundle = {}, {}, False, None
         for page in sorted(args.dump.glob('Page_*.txt')):
             for line in GENERATOR.read_page(page).splitlines():
                 if line == '--- Begin AssetBundles ---':
@@ -188,14 +231,21 @@ def main():
                     native.setdefault(owner, set())
                 elif active and bundle in ('Client', 'UI') and line.startswith('    '):
                     native[owner].add(line.strip())
+                elif active and bundle == 'Server' and line.startswith('    '):
+                    server.setdefault(owner, set()).add(line.strip())
         omissions = {p for record in records.values() for p in record['excluded_portraits']}
         assert len(omissions) == 23
         assert sum(bool(record['excluded_portraits']) for record in records.values()) == 61
+        assert len({p for record in records.values() for p in record['native_skin_parts']}) == 146
         for owner, record in records.items():
             primary = record['aliases'][1] if record['kind'] == 'SkinData' else owner
             wanted = native[owner] | {primary}
             excluded = set(record['excluded_portraits'])
-            assert excluded <= wanted and set(record['paths']) == wanted - excluded
+            parts = set(record['native_skin_parts'])
+            if parts:
+                assert record['kind'] == 'SkinData' and parts <= server[owner] & native[owner]
+                assert all(p.lower().endswith(('_outline', '_outline_2', '_shadow', '_shadows')) for p in parts)
+            assert excluded <= wanted and set(record['paths']) == wanted - excluded - parts
             assert all(GENERATOR.VERSUS_PORTRAIT.fullmatch(path) for path in excluded)
             for alias in record['aliases']:
                 character, skin = (alias, SKIN) if record['kind'] == 'CharacterData' else (CHARACTER, alias)
@@ -203,7 +253,7 @@ def main():
                 expected = sorted(set(record['paths'] + records[SKIN if record['kind'] == 'CharacterData' else CHARACTER]['paths']))
                 assert list(got.values()) == expected, alias
                 assert receipt.pathCount == len(expected)
-            checks.append({'case': 'native bundle parity minus proven portraits: ' + record['primary_id'], 'ok': True})
+            checks.append({'case': 'warmup, native skin parts and proven portraits: ' + record['primary_id'], 'ok': True})
     report = {'passed': sum(c['ok'] for c in checks), 'total': len(checks),
               'sourceSha256': hashlib.sha256(SOURCE_PATH.read_bytes()).hexdigest(), 'checks': checks}
     print(json.dumps(report, indent=2))

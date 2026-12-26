@@ -177,6 +177,17 @@ field name on `MeResponseV1` / `PMPlayerPublicProfile` is **not
 catalogued** (`StrikerId`? `EquippedStriker`? `CurrentCharacterId`?
 none of these are confirmed). See [open questions](#open-questions).
 
+## Skin loading in Free Practice
+
+The Practice host already requests each selected skin's Server bundle.
+The [warmup catalog generator](../../tools/re/generate_practice_asset_catalog.py)
+leaves outline and shadow meshes to the native skin manager when that same
+skin's Server bundle includes them. A cosmetic mod can replace the package
+and change the exported object name. Requiring the original name in a second
+load can block the switch before the game receives it. Generation still checks
+the shipping registry and pak for every such mesh. Bodies, attachments and
+ability effects (including Rune's `VFXShadow`) remain in the extra preload list.
+
 ## Cross-references
 
 - **Player-side mechanic layer (what a Striker is):** [`docs/game/strikers-and-abilities.md`](../game/strikers-and-abilities.md)

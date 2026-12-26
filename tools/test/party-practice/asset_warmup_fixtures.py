@@ -93,7 +93,18 @@ case('mismatched skin cannot preload another character', "SKIN.CharacterId='othe
 case('pending checks never repeat loading', 'begin(); for i=1,15 do assert(not M.poll(REC,WORLD,PC)) end;assert(spawns==1 and starts==1 and resolves==1)')
 case('completion requires all assets and records time', 'begin(); ACTOR.Ready=true;ACTOR.LoadedCount=2;CPU=1.25;assert(M.poll(REC,WORLD,PC));assert(REC.seconds==.25)')
 case('timeout cannot become success', 'begin();NOW=41;assert(not pcall(M.poll,REC,WORLD,PC));assert(not REC.ready)')
-case('load failure is surfaced', "begin();ACTOR.Failed=true;ACTOR.FailedPath='/Game/B.B';assert(not pcall(M.poll,REC,WORLD,PC))")
+case('load failure identifies the path and skin', '''
+begin();ACTOR.Failed=true;ACTOR.FailedPath='/Game/B.B'
+local ok,err=pcall(M.poll,REC,WORLD,PC)
+assert(not ok and err:find('/Game/B.B',1,true) and err:find('skin=skin',1,true) and not REC.ready)
+''')
+case('failed UE4SS FString reports the actual path instead of an address', '''
+begin();ACTOR.Failed=true
+ACTOR.FailedPath=setmetatable({ToString=function()return '/Game/B.B'end},
+    {__tostring=function()return 'FString: 0000'end})
+local ok,err=pcall(M.poll,REC,WORLD,PC)
+assert(not ok and err:find('/Game/B.B',1,true) and not err:find('FString:',1,true) and not REC.ready)
+''')
 case('partial ready is rejected', 'begin();ACTOR.Ready=true;ACTOR.LoadedCount=1;assert(not pcall(M.poll,REC,WORLD,PC))')
 case('reused path cannot impersonate helper', "begin();object(REC.actor);assert(not pcall(M.poll,REC,WORLD,PC))")
 case('wrong world cannot advance', "begin();assert(not pcall(M.poll,REC,object('other'),PC))")

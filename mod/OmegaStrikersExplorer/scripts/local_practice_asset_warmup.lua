@@ -100,7 +100,12 @@ function M.beginContent(world,pc,token)
 end
 function M.poll(record, world, pc)
     local actor = actorFor(record,world,pc)
-    assert(actor.Failed ~= true, "Asset preparation failed: " .. tostring(actor.FailedPath))
+    if actor.Failed == true then
+        local failed = actor.FailedPath
+        local failedPath = failed and text(failed) or ""
+        error("Asset preparation failed: " .. (failedPath ~= "" and failedPath or "unknown path")
+            .. (record.skin and " skin=" .. record.skin or ""))
+    end
     assert(actor.RequestedCount == record.count and actor.LoadedCount >= 0
         and actor.LoadedCount <= record.count, "Asset preparation counters changed")
     if actor.Ready == true then
