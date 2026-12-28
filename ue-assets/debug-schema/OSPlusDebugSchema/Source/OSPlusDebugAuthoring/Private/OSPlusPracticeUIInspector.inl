@@ -117,7 +117,7 @@ bool InspectorRow(UWidgetBlueprint* R,FString& Errors)
     auto* T=R->WidgetTree.Get();
     CastChecked<UButtonSlot>(CastChecked<UButton>(T->FindWidget(TEXT("SequenceRowButton")))->GetContentSlot())->SetHorizontalAlignment(HAlign_Fill);
     CastChecked<UVerticalBoxSlot>(T->FindWidget(TEXT("StudioInlineSlot"))->Slot)->SetPadding(FMargin(7,0,7,4));
-    CastChecked<USizeBox>(T->RootWidget)->SetMinDesiredHeight(48);
+    CastChecked<USizeBox>(T->RootWidget)->SetMinDesiredHeight(46);
     if(!FindGraph(R,TEXT("OSPlus_AttachStepEditor")))Declare(R,TEXT("OSPlus_AttachStepEditor"),{{TEXT("Editor"),Obj(UWidget::StaticClass())}});
     if(!Compile(R,Errors))return false;Graph G(R,Reset(R,TEXT("OSPlus_AttachStepEditor")));auto* E=G.Guard(G.Start(),G.Valid(G.In(TEXT("Editor"))));E=G.Chain(E,G.Call(UWidget::StaticClass(),TEXT("RemoveFromParent"),G.In(TEXT("Editor"))));auto* Add=G.Call(UVerticalBox::StaticClass(),TEXT("AddChildToVerticalBox"),G.Get(TEXT("StudioInlineSlot")));G.Link(G.In(TEXT("Editor")),G.Pin(Add,TEXT("Content")));G.End(G.Chain(E,Add));return Check(G,Errors)&&Compile(R,Errors);
 }
@@ -193,7 +193,7 @@ bool InspectorFunctions(UWidgetBlueprint* P,UWidgetBlueprint* R,UWidgetBlueprint
         auto* Browsing=G.Binary(TEXT("BooleanAND"),HasBot->GetReturnValuePin(),G.Unary(TEXT("Not_PreBool"),G.Get(TEXT("StudioWaiting"))));
         E=Show(G,E,TEXT("StudioStepStrip"),G.Binary(TEXT("BooleanAND"),G.Binary(TEXT("Greater_IntInt"),Step,InspectorInteger(G,0)),G.Binary(TEXT("BooleanAND"),Multiple,Browsing)));
         E=Show(G,E,TEXT("StudioBotTools"),Page);
-        E=Show(G,E,TEXT("StudioRosterGrid"),G.Binary(TEXT("Greater_IntInt"),G.Get(TEXT("StudioRosterCount")),InspectorInteger(G,1)));
+        E=Show(G,E,TEXT("StudioRosterGrid"),G.Binary(TEXT("Greater_IntInt"),G.Get(TEXT("StudioRosterCount")),InspectorInteger(G,0)));
         auto* Capacity=G.Binary(TEXT("Less_IntInt"),G.Get(TEXT("StudioRosterCount")),InspectorInteger(G,6));
         for(const TCHAR* Key:{TEXT("StudioSpawnSide"),TEXT("StudioAddBot")})E=Show(G,E,Key,Capacity);
         E=G.Enabled(E,G.Get(TEXT("StudioPrevStep")),G.Binary(TEXT("BooleanAND"),OverlayIdle(G),G.Binary(TEXT("Greater_IntInt"),Step,InspectorInteger(G,1))));
@@ -207,8 +207,16 @@ bool InspectorFunctions(UWidgetBlueprint* P,UWidgetBlueprint* R,UWidgetBlueprint
         for(const TCHAR* N:{TEXT("StudioDetails"),TEXT("StudioAddMove"),TEXT("StudioMovePoint")})E=G.Enabled(E,G.Get(N),G.Binary(TEXT("BooleanAND"),G.Get(TEXT("StudioCanEdit")),OverlayIdle(G)));E=G.Enabled(E,G.Get(TEXT("StudioAddBot")),G.Binary(TEXT("BooleanAND"),G.Get(TEXT("SetupSpawnAllowed")),OverlayIdle(G)));E=G.Enabled(E,G.Get(TEXT("StudioDuplicateBot")),G.Binary(TEXT("BooleanAND"),G.Get(TEXT("StudioCanEdit")),G.Binary(TEXT("BooleanAND"),G.Get(TEXT("SetupSpawnAllowed")),OverlayIdle(G))));
         for(const auto& Pair:{TPair<const TCHAR*,const TCHAR*>(TEXT("OverlayStart"),TEXT("OverlayCanStart")),{TEXT("OverlayStartFooter"),TEXT("OverlayCanStart")},{TEXT("OverlayRetry"),TEXT("OverlayCanRetry")},{TEXT("OverlayRetryFooter"),TEXT("OverlayCanRetry")}})E=G.Enabled(E,G.Get(Pair.Key),G.Binary(TEXT("BooleanAND"),OverlayIdle(G),G.Get(Pair.Value)));
         auto* ScenePlacement=G.Binary(TEXT("BooleanAND"),G.Get(TEXT("BotPlacing")),G.Binary(TEXT("BooleanOR"),Equal(G,G.Get(TEXT("BotPlacementKind")),12),Equal(G,G.Get(TEXT("BotPlacementKind")),13)));auto* RouteVisible=G.Branch(E,G.Binary(TEXT("BooleanAND"),G.Unary(TEXT("Not_PreBool"),ScenePlacement),G.Binary(TEXT("BooleanAND"),G.Get(TEXT("OverlayPaused")),G.Binary(TEXT("BooleanOR"),G.Binary(TEXT("BooleanAND"),Page,G.Get(TEXT("IsOpen"))),G.Get(TEXT("BotPlacing"))))));auto* RouteJoin=GetDefault<UEdGraphSchema_K2>()->SpawnVariableSetNode(FVector2D(G.X,0),G.G,TEXT("StudioCanEdit"),P->SkeletonGeneratedClass);G.Link(G.Get(TEXT("StudioCanEdit")),G.Pin(RouteJoin,TEXT("StudioCanEdit")));G.Link(G.Visible(RouteVisible->GetThenPin(),G.Get(TEXT("StudioRoute")),TEXT("HitTestInvisible")),RouteJoin->GetExecPin());G.Link(G.Visible(RouteVisible->GetElsePin(),G.Get(TEXT("StudioRoute")),TEXT("Collapsed")),RouteJoin->GetExecPin());E=RouteJoin->GetThenPin();
-        auto* W=G.Call(USizeBox::StaticClass(),TEXT("SetWidthOverride"),G.Get(TEXT("PopoverSize")));G.Link(SelectNumber(G,Page,SelectNumber(G,HasBot->GetReturnValuePin(),794,InspectorInteger(G,660)),SelectNumber(G,Setup,660,SelectNumber(G,G.Binary(TEXT("BooleanOR"),G.IsKind(G.Get(TEXT("ActiveKind")),2),G.IsKind(G.Get(TEXT("ActiveKind")),1)),640,SelectNumber(G,G.IsKind(G.Get(TEXT("ActiveKind")),8),644,InspectorInteger(G,480))))),G.Pin(W,TEXT("InWidthOverride")));E=G.Chain(E,W);auto* B=G.Branch(E,Page);auto* Height=G.Call(USizeBox::StaticClass(),TEXT("SetHeightOverride"),G.Get(TEXT("OverlayWorkspaceSize")));G.Link(SelectNumber(G,HasBot->GetReturnValuePin(),SelectNumber(G,
-            Equal(G,G.Get(TEXT("StudioRosterCount")),1),550,InspectorInteger(G,632)),InspectorInteger(G,98)),G.Pin(Height,TEXT("InHeightOverride")));G.End(G.Chain(B->GetThenPin(),Height));G.End(B->GetElsePin());if(!Check(G,Errors))return false;}
+        auto* W=G.Call(USizeBox::StaticClass(),TEXT("SetWidthOverride"),G.Get(TEXT("PopoverSize")));
+        auto* Kind=G.Get(TEXT("ActiveKind"));
+        auto* Library=G.Binary(TEXT("BooleanOR"),G.IsKind(Kind,7),G.IsKind(Kind,8));
+        auto* Editor=G.Binary(TEXT("BooleanOR"),Library,G.Binary(TEXT("BooleanOR"),Page,Setup));
+        auto* Personal=G.Binary(TEXT("BooleanOR"),G.IsKind(Kind,2),G.IsKind(Kind,1));
+        G.Link(SelectNumber(G,Editor,660,SelectNumber(G,Personal,640,InspectorInteger(G,480))),G.Pin(W,TEXT("InWidthOverride")));
+        E=G.Chain(E,W);auto* B=G.Branch(E,Page);
+        auto* Height=G.Call(USizeBox::StaticClass(),TEXT("SetHeightOverride"),G.Get(TEXT("OverlayWorkspaceSize")));
+        G.Link(SelectNumber(G,HasBot->GetReturnValuePin(),592,InspectorInteger(G,98)),G.Pin(Height,TEXT("InHeightOverride")));
+        G.End(G.Chain(B->GetThenPin(),Height));G.End(B->GetElsePin());if(!Check(G,Errors))return false;}
     {Graph G(P,Reset(P,TEXT("OSPlus_StudioFonts")));auto* E=G.Guard(G.Start(),G.Valid(G.Get(TEXT("BodyFont"))));TArray<UWidget*> Widgets;P->WidgetTree->GetAllWidgets(Widgets);for(auto* W:Widgets)if(W->GetName().StartsWith(TEXT("Studio"))){if(Cast<UTextBlock>(W))E=SetFont(G,E,*W->GetName());else if(Cast<UEditableTextBox>(W))E=OverlayInputFont(G,E,*W->GetName());}G.End(E);if(!Check(G,Errors))return false;}
     {Graph G(P,Reset(P,TEXT("OSPlus_ClearStudioPendingActor")));G.End(G.Set(G.Start(),TEXT("BotPendingPawn"),nullptr,TEXT("None")));if(!Check(G,Errors))return false;}
     {Graph G(P,Reset(P,TEXT("OSPlus_ClearStudioContext")));auto* E=G.Start();for(const TCHAR* N:{TEXT("StudioCapturedPawn"),TEXT("StudioPlacementPawn"),TEXT("StudioRangeCore"),TEXT("BotPendingPawn")})E=G.Set(E,N,nullptr,TEXT("None"));E=G.Set(E,TEXT("StudioRangeAvailable"),nullptr,TEXT("false"));G.End(G.Chain(E,G.Call(UPanelWidget::StaticClass(),TEXT("ClearChildren"),G.Get(TEXT("StudioRoute")))));if(!Check(G,Errors))return false;}

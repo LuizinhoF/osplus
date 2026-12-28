@@ -99,6 +99,33 @@
                     }
                     auto* Card=CastChecked<UButton>(View->WidgetTree->FindWidget(TEXT("EntryButton")));
                     const FString Case(Scene);
+                    if(Case==TEXT("hud")||Case==TEXT("passive")||Case==TEXT("revealed"))
+                    {
+                        // Check the real Slate path at the same button positions before,
+                        // during and after play. An invisible button can still eat a shot.
+                        const bool Passive=Case==TEXT("passive");
+                        int32 Samples=0,Intercepted=0;
+                        for(const TCHAR* Name:{TEXT("EntryButton"),TEXT("OverlaySetupQuick"),TEXT("OverlayQueue"),
+                            TEXT("OverlayFriends"),TEXT("OverlayCooldowns"),TEXT("OverlayEnergy"),TEXT("OverlayCore")})
+                        {
+                            auto* Item=View->WidgetTree->FindWidget(Name);
+                            const auto& Bounds=Item->GetPaintSpaceGeometry();
+                            const FVector2D Extent(Bounds.GetLocalSize());
+                            if(Extent.X<30||Extent.Y<20) Errors+=FString::Printf(TEXT("%s missing %s bounds. "),Scene,Name);
+                            for(float X:{.1f,.5f,.9f})for(float Y:{.15f,.5f,.85f})
+                            {
+                                const auto At=Bounds.LocalToAbsolute(FVector2D(Extent.X*X,Extent.Y*Y));
+                                const auto Path=HitGrid->GetBubblePath(At,0,false);
+                                ++Samples;
+                                if(Path.ContainsByPredicate([&](const FWidgetAndPointer& Node){
+                                    return Node.Widget==Item->GetCachedWidget()||(Passive&&Node.Widget==SurfaceWidget);
+                                }))++Intercepted;
+                            }
+                        }
+                        UE_LOG(LogTemp,Display,TEXT("Practice HUD %s %dx%d hits=%d/%d"),Scene,Target->SizeX,Target->SizeY,Intercepted,Samples);
+                        if(Intercepted!=(Passive?0:Samples))
+                            Errors+=FString::Printf(TEXT("%s unexpected Practice hit paths %d/%d. "),Scene,Intercepted,Samples);
+                    }
                     if(Case.StartsWith(TEXT("share-")))
                     {
                         auto Hit=[&](const TCHAR* Key){
@@ -162,24 +189,42 @@
                     {
                         const auto& Row=View->WidgetTree->FindWidget(TEXT("StudioFooterActions"))->GetPaintSpaceGeometry();
                         const auto& Retry=View->WidgetTree->FindWidget(TEXT("OverlayRetryFooter"))->GetPaintSpaceGeometry();
-                        const auto End=Retry.LocalToAbsolute(Retry.GetLocalSize());
-                        if(Retry.GetLocalSize().X<100||End.X>Size.X||!FMath::IsNearlyEqual(End.X,Row.LocalToAbsolute(Row.GetLocalSize()).X,1.5))
-                            Errors+=FString::Printf(TEXT("%s playback exceeds panel. "),Scene);
+                        const auto& Mode=View->WidgetTree->FindWidget(TEXT("StudioRetryMode"))->GetPaintSpaceGeometry();
+                        const auto& Start=View->WidgetTree->FindWidget(TEXT("OverlayStartFooter"))->GetPaintSpaceGeometry();
+                        const auto End=Start.LocalToAbsolute(Start.GetLocalSize());
+                        if(Retry.GetLocalSize().X<100||Mode.GetLocalSize().X<64||Start.GetLocalSize().X<100||
+                            !FMath::IsNearlyEqual(Retry.LocalToAbsolute(Retry.GetLocalSize()).X,Mode.LocalToAbsolute(FVector2D::ZeroVector).X,1.5)||
+                            Mode.LocalToAbsolute(Mode.GetLocalSize()).X>=Start.LocalToAbsolute(FVector2D::ZeroVector).X||
+                            End.X>Size.X||End.Y>Size.Y||!FMath::IsNearlyEqual(End.X,Row.LocalToAbsolute(Row.GetLocalSize()).X,1.5))
+                            Errors+=FString::Printf(TEXT("%s playback group exceeds panel or separates Retry and its mode. "),Scene);
+                    }
+                    if(Case==TEXT("setup")||Case==TEXT("studio")||Case==TEXT("training")||Case==TEXT("library"))
+                    {
+                        for(const auto& Tab:PracticeNav::Tabs)
+                        {
+                            auto* Item=View->WidgetTree->FindWidget(Tab.Key);
+                            const auto& Bounds=Item->GetPaintSpaceGeometry();
+                            const FVector2D Extent(Bounds.GetLocalSize());
+                            const auto Path=HitGrid->GetBubblePath(Bounds.LocalToAbsolute(Extent*.5),0,false);
+                            if(Extent.X<100||Extent.Y<30||!Path.ContainsByPredicate([&](const FWidgetAndPointer& Node){return Node.Widget==Item->GetCachedWidget();}))
+                                Errors+=FString::Printf(TEXT("%s tab %s is inaccessible. "),Scene,Tab.Key);
+                        }
                     }
                     if(Case==TEXT("setup")||Case==TEXT("serve"))
                     {
                         auto* SaveButton=View->WidgetTree->FindWidget(TEXT("StudioSetupSave"));
                         auto* SaveText=CastChecked<UTextBlock>(View->WidgetTree->FindWidget(TEXT("StudioSetupSaveLabel")));
                         const auto& SaveGeo=SaveButton->GetPaintSpaceGeometry();
-                        const auto& Mode=View->WidgetTree->FindWidget(TEXT("StudioRetryMode"))->GetPaintSpaceGeometry();
-                        const auto& Start=View->WidgetTree->FindWidget(TEXT("OverlayStartFooter"))->GetPaintSpaceGeometry();
+                        const auto& TitleFit=View->WidgetTree->FindWidget(TEXT("StudioTitleFit"))->GetPaintSpaceGeometry();
+                        const auto& DockButton=View->WidgetTree->FindWidget(TEXT("OverlayDock"))->GetPaintSpaceGeometry();
                         const FVector2D SaveSize(SaveGeo.GetLocalSize());
                         const bool Dirty=Case==TEXT("setup");
                         if(SaveButton->GetIsEnabled()!=Dirty||SaveSize.X<80||SaveSize.Y<32||
                             SaveText->GetText().ToString()!=(Pt?TEXT("SALVAR"):TEXT("SAVE"))||
                             SaveText->GetDesiredSize().X>SaveSize.X-20||
-                            SaveGeo.LocalToAbsolute(FVector2D::ZeroVector).X<=Mode.LocalToAbsolute(Mode.GetLocalSize()).X||
-                            SaveGeo.LocalToAbsolute(SaveSize).X>=Start.LocalToAbsolute(FVector2D::ZeroVector).X)
+                            SaveGeo.LocalToAbsolute(FVector2D::ZeroVector).X<=TitleFit.LocalToAbsolute(TitleFit.GetLocalSize()).X||
+                            SaveGeo.LocalToAbsolute(SaveSize).X>=DockButton.LocalToAbsolute(FVector2D::ZeroVector).X||
+                            SaveButton->GetParent()!=View->WidgetTree->FindWidget(TEXT("Header")))
                             Errors+=FString::Printf(TEXT("%s setup Save layout or state invalid. "),Scene);
                         if(Dirty)
                         {
@@ -299,7 +344,7 @@
                 });
                 Send(TEXT("OSPlus_RefreshFilters"), EmptyArgs);
                 Send(TEXT("OSPlus_SetBackAvailable"),[&](UFunction* Fn,void* Args){
-                    SetBool(Fn,Args,TEXT("Available"),PageKind==4||PageKind>=6||((PageKind==1||PageKind==2)&&
+                    SetBool(Fn,Args,TEXT("Available"),PageKind==4||((PageKind==1||PageKind==2)&&
                         !FindFProperty<FStrProperty>(View->GetClass(),TEXT("OverlayBotTarget"))->GetPropertyValue_InContainer(View).IsEmpty()));
                 });
             };
@@ -337,6 +382,16 @@
             Session(true, false, false, false);
             Page(0);
             Capture(TEXT("hud"));
+            for(bool Passive:{true,false})
+            {
+                Send(TEXT("OSPlus_SetPlayHUD"),[&](UFunction* Fn,void* Args){
+                    SetBool(Fn,Args,TEXT("Passive"),Passive);
+                    SetString(Fn,Args,TEXT("Message"),Pt?TEXT("F8 · Controles de treino"):TEXT("F8 · Practice controls"));
+                });
+                // The dock may refresh independently after Lua has set the input gate.
+                Session(true,false,false,false);
+                Capture(Passive?TEXT("passive"):TEXT("revealed"));
+            }
             Page(7); Capture(TEXT("training"));
             Page(0);
             Session(false, false, true, false);
@@ -500,6 +555,9 @@
             };
             Send(TEXT("OSPlus_SetPresetName"),[&](UFunction* Fn,void* Args){SetString(Fn,Args,TEXT("Value"),Pt?TEXT("Defesa em dupla"):TEXT("Double coverage"));});
             auto SetupDetail=[&](bool Received,const TCHAR* Notice=TEXT("")){
+                Send(TEXT("OSPlus_SetBackAvailable"),[&](UFunction* Fn,void* Args){
+                    SetBool(Fn,Args,TEXT("Available"),true);
+                });
                 Send(TEXT("OSPlus_SetPresetView"),[&](UFunction* Fn,void* Args){
                     SetInt(Fn,Args,TEXT("SlotIndex"),Received?4:1);
                     SetString(Fn,Args,TEXT("Heading"),Pt?TEXT("Defesa em dupla"):TEXT("Double coverage"));
@@ -698,6 +756,12 @@
             {
                 for(bool Pending:{true,false})
                 {
+                    Send(TEXT("OSPlus_SetRetrySummary"),[&](UFunction* Fn,void* Args){
+                        const TCHAR* Summary=Pt?
+                            TEXT("Descartar 2 alterações?\nKai · Espera   450 → 300 ms\nDubu · Reação   75 → 125 ms"):
+                            TEXT("Discard 2 changes?\nKai · Wait   450 → 300 ms\nDubu · Reaction   75 → 125 ms");
+                        SetString(Fn,Args,TEXT("Summary"),Pending?Summary:TEXT(""));
+                    });
                     Send(TEXT("OSPlus_SetRetryPending"),[&](UFunction* Fn,void* Args){
                         SetBool(Fn,Args,TEXT("Pending"),Pending);
                         SetBool(Fn,Args,TEXT("Portuguese"),Pt);
@@ -741,6 +805,12 @@
             // A roster replacement republishes the sequence on a new selection.
             // Construct fresh row widgets for that visit. A culled Slate row
             // otherwise still reports the previous two-bot layout as its last paint.
+            auto StepContext=[&](bool CanOverlap,const TCHAR* Timing=TEXT("")){
+                Send(TEXT("OSPlus_SetStudioStepContext"),[&](UFunction* Fn,void* Args){
+                    SetBool(Fn,Args,TEXT("CanOverlap"),CanOverlap);
+                    SetString(Fn,Args,TEXT("Timing"),Timing);
+                });
+            };
             auto PublishRecipe = [&](bool Walking=false)
             {
                 Send(TEXT("OSPlus_BeginSequence"), [&](UFunction* Fn, void* Args) {
@@ -748,23 +818,27 @@
                     SetString(Fn, Args, TEXT("Name"), Names[0]);
                     SetString(Fn, Args, TEXT("Status"), Pt ? TEXT("Pronto para iniciar") : TEXT("Ready to start"));
                     SetBool(Fn, Args, TEXT("CanEdit"), true);
-                    SetInt(Fn, Args, TEXT("Count"), 3);
+                    SetInt(Fn, Args, TEXT("Count"), Walking?4:3);
                     SetInt(Fn, Args, TEXT("Generation"), 1);
                     SetInt(Fn, Args, TEXT("SelectedIndex"), 1);
                 });
                 const TCHAR* Labels[] = {Pt ? TEXT("Golpe") : TEXT("Strike"), Pt ? TEXT("Aguardar") : TEXT("Wait"),
-                    Pt ? TEXT("Mover até o ponto") : TEXT("Move to point")};
-                const TCHAR* Details[] = {Pt ? TEXT("Na direção do Núcleo") : TEXT("Toward the Core"), TEXT("300 ms"),
-                    Walking ? (Pt ? TEXT("Continuar em movimento") : TEXT("Continue while walking")) : (Pt ? TEXT("Continuar ao chegar") : TEXT("Continue on arrival"))};
-                for (int32 Index = 0; Index < 3; ++Index)
+                    Pt ? TEXT("Mover") : TEXT("Move")};
+                const TCHAR* Details[] = {Pt ? TEXT("Mira · Núcleo") : TEXT("Aim · Core"), TEXT("300 ms"),
+                    Walking ? (Pt ? TEXT("Em movimento") : TEXT("While moving")) : (Pt ? TEXT("Aguardar chegada") : TEXT("Wait for arrival"))};
+                for (int32 Index = 0; Index < (Walking?4:3); ++Index)
                 {
                     Send(TEXT("OSPlus_AddSequenceStep"), [&](UFunction* Fn, void* Args) {
                         SetInt(Fn, Args, TEXT("Index"), Index + 1);
-                        SetString(Fn, Args, TEXT("Label"), Labels[Index]);
-                        SetString(Fn, Args, TEXT("Detail"), Details[Index]);
+                        SetString(Fn, Args, TEXT("Label"), Labels[Index==3?0:Index]);
+                        SetString(Fn, Args, TEXT("Detail"), Details[Index==3?0:Index]);
                         SetBool(Fn, Args, TEXT("Selected"), Index == 0);
                     });
                 }
+                Send(TEXT("OSPlus_SetStudioWait"),[&](UFunction* Fn,void* Args){
+                    SetInt(Fn,Args,TEXT("Index"),2);
+                    SetInt(Fn,Args,TEXT("Ms"),300);
+                });
                 Send(TEXT("OSPlus_SetSequenceEditor"), [&](UFunction* Fn, void* Args) {
                     SetInt(Fn, Args, TEXT("Index"), 1);
                     SetInt(Fn, Args, TEXT("Kind"), 1);
@@ -772,6 +846,7 @@
                     SetBool(Fn, Args, TEXT("CanEdit"), true);
                     SetBool(Fn, Args, TEXT("CanUndo"), true);
                 });
+                StepContext(false,Pt?TEXT("120 ms após o Núcleo entrar no alcance"):TEXT("120 ms after Core enters range"));
             };
             auto BehaviorMode = [&](int32 Mode, bool Overlap) {
                 Send(TEXT("OSPlus_SetBotBehavior"), [&](UFunction* Fn, void* Args) {
@@ -793,6 +868,7 @@
                     SetInt(Fn,Args,TEXT("Index"),0);SetInt(Fn,Args,TEXT("Kind"),1);
                     SetBool(Fn,Args,TEXT("CanEdit"),true);SetBool(Fn,Args,TEXT("CanUndo"),true);
                 });
+                StepContext(false);
             };
             Roster(1);Overview();Capture(TEXT("overview"));
             {
@@ -875,6 +951,7 @@
                     SetBool(Fn, Args, TEXT("CanEdit"), true);
                     SetBool(Fn, Args, TEXT("CanUndo"), true);
                 });
+                StepContext(false,Index==2?(Pt?TEXT("300 ms após o Golpe"):TEXT("300 ms after Strike")):TEXT(""));
                 Capture(Index==2 ? TEXT("wait") : TEXT("move"));
             }
             PublishRecipe(true);
@@ -888,6 +965,7 @@
                 SetBool(Fn, Args, TEXT("CanEdit"), true);
                 SetBool(Fn, Args, TEXT("CanUndo"), true);
             });
+            StepContext(true);
             BehaviorMode(0,true); Capture(TEXT("overlap"));
             BehaviorMode(3,false);
             Send(TEXT("OSPlus_RefreshInspector"),EmptyArgs);

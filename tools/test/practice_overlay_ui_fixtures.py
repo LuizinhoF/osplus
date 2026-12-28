@@ -20,7 +20,8 @@ p.scenarioSnapshot=function()
 end
 w.OverlayPendingAction=0;w.OverlayPendingRevision=4
 function w:OSPlus_Open(kind)self.IsOpen=true;self.ActiveKind=kind end
-function w:OSPlus_ClearOverlayIntent()overlayClears=overlayClears+1;self.OverlayPendingAction=0 end
+function w:OSPlus_ClearOverlayIntent()overlayClears=overlayClears+1;self.OverlayPendingAction=0;self.OverlayBackKind=0 end
+function w:OSPlus_SetBackAvailable(value)self.OverlayCanBack=value end
 function w:OSPlus_SetOverlayState(...)overlayPublications=overlayPublications+1;self.overlay={...}end
 function w:OSPlus_SetRetryPending(value,pt)
  self.StudioRetryConfirm=value;self.confirmLocale=pt;self.confirmCalls=(self.confirmCalls or 0)+1
@@ -46,7 +47,9 @@ onScenario=function(kind,revision,value)
  elseif kind=='coreReset' then scenario.coreSpeed=0;scenario.coreAimed=false;scenario.corePositioned=false
  end
 end
-function overlay(kind,revision)w.OverlayPendingAction=kind;w.OverlayPendingRevision=revision or 4;tick()end
+function overlay(kind,revision,origin)
+ w.OverlayPendingAction=kind;w.OverlayPendingRevision=revision or 4;w.OverlayBackKind=origin or w.ActiveKind;tick()
+end
 function launchSetup()
  enableScenePlacement()
  ctx.host=true;ctx.setupHeld=true;w.IsOpen=true;w.ActiveKind=3;w.SessionRevision=ctx.revision
@@ -61,6 +64,39 @@ function launchSetup()
 end
 '''
 CASES={
+ 'Arena, Bots and Drills are peers and keep a single pause':r'''
+   enableStudio();launchSetup()
+   for _,entry in ipairs({{42,6},{43,7},{41,3},{43,7},{42,6},{41,3}}) do
+    overlay(entry[1])
+    assert(w.ActiveKind==entry[2] and not w.OverlayCanBack and w.IsOpen and ctx.setupHeld)
+    overlay(28);assert(w.ActiveKind==entry[2] and w.IsOpen)
+   end
+   assert(#scenarioRequests==0 and #requests==0 and overlayClears==12)
+ ''',
+ 'Drills opens a child picker and Back returns to Drills once':r'''
+   enableStudio();launchSetup();ctx.canCharacter=true;overlay(43);overlay(11)
+   assert(w.ActiveKind==1 and adapter:spawnTemplate()==1 and w.OverlayCanBack)
+   overlay(42);assert(w.ActiveKind==1 and w.OverlayCanBack)
+   overlay(28);assert(w.ActiveKind==7 and not w.OverlayCanBack and not adapter:spawnTemplate())
+   overlay(28);assert(w.ActiveKind==7 and ctx.setupHeld and #scenarioRequests==0 and #requests==0)
+ ''',
+ 'entering Bots from unpaused Drills requests a single edit':r'''
+   enableStudio();ctx.host=true;w.SessionRevision=4;scenario.canEdit=true;overlay(10)
+   assert(w.ActiveKind==7 and not ctx.setupHeld)
+   overlay(42);overlay(41);overlay(43);overlay(42)
+   assert(w.ActiveKind==6 and ctx.setupHeld and #scenarioRequests==1 and scenarioRequests[1].kind=='edit')
+ ''',
+ **{f'tab navigation ignores {reason}':f'''
+   enableStudio();launchSetup();{guard}
+   overlay(42,{revision},{source})
+   assert(w.ActiveKind==3 and overlayClears==1 and #requests==0 and #scenarioRequests==0)
+ ''' for reason,guard,revision,source in [
+  ('guest','ctx.host=false;ctx.canManageShared=false',4,3),('lost host rights','ctx.host=false',4,3),
+  ('blocked input','blocked=true',4,3),('closed panel','w.IsOpen=false',4,3),
+  ('stale session','',3,3),('stale page','',4,7),('pending Retry confirmation','w.StudioRetryConfirm=true',4,3),
+  ('pending roster update','w.StudioWaiting=true',4,3),('draft placement','w.BotPlacing=true',4,3),
+  ('concurrent picker','w.PendingReady=true',4,3),('busy library','w.OverlayPresetBusy=true',4,3),
+ ]},
  'live goal fallback remains visible and localized until a stable checkpoint':r'''
     scenario.status='Drill running';scenario.hasSequence=true;scenario.canRetry=true
     scenario.retryKeepsGoals=true;scenarioGeneration=2;tick()
@@ -164,10 +200,10 @@ CASES={
     count=count+1;return true
    end
    overlay(10);overlay(12);local selected=adapter:spawnTemplate()
-   w.ActiveKind=6;selectedUI.operation={kind=6,template=selected,token='bot1'}
+   w.ActiveKind=6;selectedUI.operation={kind=6,template=selected,token='bot1',characterId='CD_FlexibleBrawler',team=1}
    snapshot.pending=true;generation=2;tick();assert(count==0)
    snapshot.pending=false;snapshot.status='Bot ready';snapshot.newBotToken='new'
-   snapshot.roster[3]={name='New',team=1,token='new',level=2,maxLevel=10,canEdit=true,isBot=true,ready=true}
+   snapshot.roster[3]={name='New',characterId='CD_FlexibleBrawler',team=1,token='new',level=2,maxLevel=10,canEdit=true,isBot=true,ready=true}
    generation=3;tick();generation=4;tick();assert(count==1 and ctx.setupHeld and #scenarioRequests==1)
  ''',
  'failed placement with assigned token does not install a rule':r'''

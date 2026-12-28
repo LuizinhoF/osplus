@@ -230,6 +230,73 @@ CASES = {
     "removed mode cancels replacement": "state(2,'queue:3v3');Q.request('queue:ranked');UI.GameModes={NORMAL};state(1);assert(Q.tick().error=='replacement_unavailable' and CALLS.start==0)",
     "external queue change is not stopped or replaced": "state(2,'queue:3v3');Q.request('queue:ranked');state(2,'queue:other');assert(Q.tick().error=='queue_changed' and CALLS.start==0 and CALLS.stop==1)",
     "timeout never sends again": "state(2,'queue:3v3');Q.request('queue:ranked');NOW=121;assert(Q.tick().error=='request_timeout');state(1);Q.tick();assert(CALLS.stop==1 and CALLS.start==0)",
+    "matching native state wins on the deadline for start, cancellation and role": """
+        Q.request('queue:ranked');NOW=120;state(2,'queue:ranked')
+        local s=Q.tick();assert(not s.error and not s.busy and s.can_control)
+        Q.cancel();NOW=140;state(1);s=Q.tick();assert(not s.error and not s.busy)
+        DELAY_ROLE=true;Q.setRole('goalie');NOW=160;UI.IntendedRole=1;s=Q.tick()
+        assert(not s.error and not s.busy and s.role=='goalie' and CALLS.start==1 and CALLS.stop==1)
+    """,
+    "late matching search clears the timeout on a fresh catalog read without a second start": """
+        Q.request('queue:ranked');NOW=121;assert(Q.tick().error=='request_timeout')
+        NOW=122;state(2,'queue:ranked');STATES.ui_state=1
+        local s=Q.tick();assert(s.recovering and s.error=='request_timeout' and not s.can_control)
+        STATES.ui_state=2;local _,fresh=Q.catalog()
+        assert(not fresh.error and not fresh.busy and fresh.queue=='queue:ranked' and fresh.can_control)
+        NOW=180;assert(not Q.tick().error and CALLS.start==1 and CALLS.stop==0)
+    """,
+    "late cancellation requires real Idle and late preference needs the requested role": """
+        state(2,'queue:3v3');sync();Q.cancel();NOW=121;assert(Q.tick().error=='request_timeout')
+        state(1);STAMP='';assert(Q.tick().error=='request_timeout')
+        STAMP='idle';sync();assert(not Q.tick().error)
+        DELAY_ROLE=true;Q.setRole('goalie');NOW=142;assert(Q.tick().error=='request_timeout')
+        UI.IntendedRole=0;assert(Q.tick().error=='request_timeout')
+        UI.IntendedRole=1;assert(not Q.tick().error and CALLS.start==0 and CALLS.stop==1)
+    """,
+    "timed out intent never completes or replays a different request": """
+        Q.request('queue:ranked');NOW=121;assert(Q.tick().error=='request_timeout')
+        Q.request('queue:3v3');state(2,'queue:ranked')
+        assert(Q.tick().error=='queue_changed' and CALLS.start==2 and CALLS.stop==0)
+    """,
+    "timed out intents retire on changed world, roster or native handoff": """
+        Q.request('queue:ranked');NOW=121;assert(Q.tick().error=='request_timeout')
+        WORLD.name='new-world';assert(not Q.tick().error)
+        Q.request('queue:ranked');NOW=142;assert(Q.tick().error=='request_timeout')
+        GROUP.Players[2]=nil;assert(not Q.tick().error)
+        Q.request('queue:ranked');NOW=163;assert(Q.tick().error=='request_timeout')
+        state(3);local s=Q.tick();assert(s.handoff and not s.error)
+        state(2,'queue:ranked');s=Q.tick()
+        assert(s.handoff and not s.can_control and not s.error and CALLS.start==3 and CALLS.stop==0)
+    """,
+    "expired replacement never starts from late Idle even on the exact deadline": """
+        state(2,'queue:3v3');Q.request('queue:ranked');NOW=120;state(1)
+        local s=Q.tick();assert(s.error=='request_timeout' and s.replacement_stopped and not s.busy)
+        NOW=180;assert(Q.tick().replacement_stopped and CALLS.start==0 and CALLS.stop==1)
+    """,
+    "replacement expires while native mode bindings are read": """
+        state(2,'queue:3v3');Q.request('queue:ranked');NOW=119;state(1)
+        ON_READ=function() NOW=120 end
+        local s=Q.tick();assert(s.error=='request_timeout' and s.replacement_stopped)
+        assert(not Q.tick().busy and CALLS.stop==1 and CALLS.start==0)
+    """,
+    "locked target after confirmed stop reports Idle only in the original session": """
+        state(2,'queue:3v3');Q.request('queue:ranked');RANKED.row.locked=true;state(1)
+        local s=Q.tick();assert(s.replacement_stopped and s.error=='replacement_unavailable' and s.can_control)
+        CTX.revision=8;s=Q.tick();assert(not s.replacement_stopped and not s.error)
+        assert(CALLS.start==0 and CALLS.stop==1)
+    """,
+    "replacement with a late start receipt clears stopped feedback without resending": """
+        state(2,'queue:3v3');Q.request('queue:ranked');state(1);Q.tick()
+        NOW=121;assert(Q.tick().replacement_stopped);state(2,'queue:ranked')
+        local s=Q.tick();assert(not s.error and not s.replacement_stopped and CALLS.start==1 and CALLS.stop==1)
+    """,
+    "service and UI disagreement is visibly syncing for a leader until they agree": """
+        STATES.ui_state=2;local s=Q.tick();assert(s.recovering and s.busy and not s.can_control and not s.can_role)
+        rejected(function()Q.request('queue:3v3')end)
+        state(2,'queue:ranked');STATES.ui_state=1;local _,other=Q.catalog()
+        assert(other.recovering and other.busy and not other.can_control);rejected(Q.cancel)
+        STATES.ui_state=2;s=Q.tick();assert(not s.recovering and not s.busy and s.can_control)
+    """,
     "duplicate click cannot duplicate service calls": "Q.request('queue:3v3');assert(not pcall(Q.request,'queue:ranked'));assert(CALLS.start==1)",
     "BP snapshot delivery of found match blocks initial action": "ON_READ=function()state(3)end;rejected(function()Q.request('queue:3v3')end)",
     "BP snapshot cleanup blocks initial action": "ON_READ=function()Q.stop('handoff')end;rejected(function()Q.request('queue:3v3')end)",

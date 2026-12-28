@@ -536,13 +536,13 @@ function M.feedback(name,revision)
 end
 local MENU_SHORTCUTS = {
     open_strikers=1, open_awakenings=2, open_players=3,
-    open_maps=4, open_bot_studio=6, open_train=7,
+    open_maps=4, open_bot_studio=6, open_train=7, open_controls=0,
 }
 local function menuBusy(widget)
     -- Match OverlayIdle and include requests that the pump has not read yet.
     return pending ~= nil or widget.PendingBusy == true or widget.PendingReady == true
         or widget.OverlayBusy == true or widget.OverlayPresetBusy == true
-        or widget.StudioWaiting == true or widget.BotPlacing == true
+        or widget.StudioWaiting == true or widget.StudioRemoving == true or widget.BotPlacing == true
         or (widget.QueuePendingAction or 0) ~= 0 or (widget.OverlayPendingAction or 0) ~= 0
         or (widget.SetupPendingAction or 0) ~= 0 or (widget.BotPendingAction or 0) ~= 0
         or (widget.SequencePendingAction or 0) ~= 0 or (widget.ScenarioPendingAction or 0) ~= 0
@@ -571,6 +571,14 @@ function M.openShortcut(action, current)
         or widget.SessionRevision ~= current.revision or widget.CanOpen ~= true
         or widget.IsOpen == true or widget.OpenRequestReady == true or menuBusy(widget)
         or kind == 6 and widget.OverlayCanEdit ~= true then return false end
+    if action=="open_controls" then
+        if widget.OverlayPaused or widget.StudioRetryConfirm or not widget.OSPlus_SetPlayHUD
+            or not provider.playAccess or state.playRequest then return false end
+        -- Resolve the toggle on the next intent pump, rechecking native
+        -- focus and permission before making any surface accept clicks.
+        state.playRequest, intentPending = true, true
+        return true
+    end
     -- Use the same deferred focus path as a HUD click. The pump rechecks
     -- permissions and native focus even if they change after the key press.
     widget:OSPlus_RequestOpen(kind)
@@ -919,7 +927,10 @@ local function mount(ctx)
         slot:SetZOrder(20)
     end
     assert(same(widget:GetParent(), canvas), "Practice HUD attachment readback failed")
-    widget:SetVisibility(4) -- SelfHitTestInvisible: only authored controls take pointer hits.
+    -- A fresh picker never briefly claims a Strike on the way into play.
+    -- Keep compatibility with the previous cooked picker until upgraded.
+    local guarded=provider.playAccess and widget.OSPlus_SetPlayHUD
+    widget:SetVisibility(guarded and 3 or 4) -- HitTestInvisible / SelfHitTestInvisible
     widget:OSPlus_SetSession(ctx.pc, ctx.revision, true, ctx.canCharacter == true, ctx.canAwakening == true)
     widget:OSPlus_SetMapAvailability(ctx.canMap == true)
     state = {world=ctx.world:GetAddress(), pc=ctx.pc:GetAddress(), ps=ctx.ps:GetAddress(),
@@ -1494,15 +1505,31 @@ local function refreshQueue(ctx, widget, blocked)
     elseif status.busy then
         message = status.pending == "starting" and tr("Starting search…", "Iniciando busca…")
             or tr("Stopping current search…", "Cancelando a busca atual…")
+    elseif status.state==1 and status.replacement_stopped then
+        message = tr("Previous search stopped. Choose a mode to search again.",
+            "Busca anterior cancelada. Escolha um modo para buscar de novo.")
     elseif status.error or state.queueActionError then
-        message = tr("The request did not complete. Check your queue and try again.",
-            "A solicitação não foi concluída. Confira sua fila e tente novamente.")
+        if status.state==2 then
+            message = message .. tr(" · Request did not complete.", " · Solicitação não concluída.")
+        else
+            message = tr("The request did not complete. Check your queue and try again.",
+                "A solicitação não foi concluída. Confira sua fila e tente novamente.")
+        end
     elseif status.state==1 and state.queueCatalogProblem then
         message=tr("Game modes temporarily unavailable.", "Modos indisponíveis no momento.")
     elseif status.state==1 and roles and role then
         message=tr("Preferred role", "Função preferida")
     elseif status.state==2 and role then
         message=message.." · "..role[pt and 2 or 1]
+    end
+    -- A native search banner already covers the normal case. Preserve status
+    -- during travel without turning the passive label into a queue button.
+    state.playQueue = not status.nativeBanner and (assigned or status.state==2 or status.recovering)
+        and message or nil
+    if state.playQueue and status.state==2 and not assigned and not status.recovering and not status.busy
+        and type(status.elapsed)=="number" and status.elapsed>=0 and status.elapsed<math.huge then
+        local seconds=math.floor(status.elapsed)
+        state.playQueue=string.format("%02d:%02d · %s",seconds//60,seconds%60,state.playQueue)
     end
     -- Only rebuild the visible queue page; native bindings are read by the
     -- typed BP getter, and native localized labels remain authoritative.
@@ -1560,7 +1587,7 @@ local function refreshQueue(ctx, widget, blocked)
     -- BP has one shared click gate. Guests with personal role access may
     -- choose a role while idle. Mode buttons and Stop remain leader-only.
     pushQueueState(ctx, widget, canControl or canRole, assigned or unavailable or status.busy == true or blocked or not ctx.ready,
-        not assigned and status.state == 2, pt, message, action ~= 0 or rowsChanged)
+        not assigned and not unavailable and status.state == 2, pt, message, action ~= 0 or rowsChanged)
     -- Only dismiss the originating queue visit on a matching native receipt.
     -- Switching via idle is not confirmation. Abandon if the player leaves,
     -- opens something else, loses leadership or receives a real match.
@@ -1577,6 +1604,48 @@ local function refreshQueue(ctx, widget, blocked)
                 state.queuePage=nil
             end
         end
+    end
+end
+local function playHUD(ctx,widget,blocked,action)
+    if not provider.playAccess or not widget.OSPlus_SetPlayHUD then return end
+    local paused=widget.OverlayPaused
+    if paused==nil then paused=ctx.setupHeld end
+    local editing=paused==true or widget.IsOpen==true or widget.BotPlacing==true
+        or widget.StudioRetryConfirm==true
+    local version,label,commands
+    if not blocked then
+        version,label,commands=provider.playAccess(state.playVersion,ctx.revision,ctx.world,ctx.pc)
+    end
+    if label and label~=state.playLabel then
+        state.playLabel=label
+        state.playHintUntil=os.time()+6
+    end
+    if blocked or editing or action~=0 or not version or commands~=state.playCommands then
+        state.playControls=false
+    elseif state.playRequest and widget.CanOpen==true and not menuBusy(widget) then
+        state.playControls=not state.playControls
+        state.playHintUntil=nil
+    end
+    state.playRequest=nil
+    state.playCommands=commands
+    state.playVersion=version
+    local passive=blocked or not (editing or state.playControls)
+    local hint=""
+    if passive and not blocked then
+        local pt=state.language=="pt-BR"
+        if version and state.playLabel=="" then
+            hint=pt and "Esc → Controles · Defina um atalho para Controles de treino"
+                or "Esc → Controls · Bind Practice controls"
+        elseif version and state.playHintUntil and os.time()<state.playHintUntil then
+            hint=state.playLabel..(pt and " · Controles de treino" or " · Practice controls")
+        end
+        if state.playQueue then
+            hint=hint=="" and state.playQueue or hint.."    ·    "..state.playQueue
+        end
+    end
+    if state.playPassive~=passive or state.playHint~=hint then
+        widget:OSPlus_SetPlayHUD(passive,hint)
+        state.playPassive,state.playHint=passive,hint
     end
 end
 local function tick()
@@ -1628,7 +1697,8 @@ local function tick()
     assert(same(widget:GetParent(), StaticFindObject(state.canvasPath)), "Practice HUD parent changed")
     if not state.languageChecked or state.languageRevision~=languageRevision then refreshOptionsLanguage(ctx,widget) end
     if not state.populated then populate(ctx, widget) end
-    local immediateInput = widget.OpenRequestReady == true or widget.PendingReady == true
+    local action=widget.OverlayPendingAction or 0
+    local immediateInput = state.playRequest==true or widget.OpenRequestReady == true or widget.PendingReady == true
         or widget.QueuePendingAction ~= 0 or setupUI and (widget.SetupPendingAction ~= 0
             or (widget.OverlayPendingAction or 0) ~= 0 or provider.scenarioSnapshot and widget.ScenarioPendingAction ~= 0)
         or botUI and (widget.BotPendingAction ~= 0 or (widget.SequencePendingAction or 0) ~= 0)
@@ -1639,6 +1709,7 @@ local function tick()
     state.nativeInputWasBlocked = blocked
     local queueOK, queueError = pcall(refreshQueue, ctx, widget, blocked)
     if not queueOK then
+        state.playQueue=nil
         if state.queueProblem ~= tostring(queueError) then provider.log("UI queue unavailable: " .. tostring(queueError)) end
         state.queueProblem = tostring(queueError)
         pushQueueState(ctx, widget, ctx.canQueue == true, true, false, state.language == "pt-BR",
@@ -1647,7 +1718,10 @@ local function tick()
     refreshAvailability(ctx, widget, blocked)
     if setupUI then
         ctx.presetLabel,ctx.presetSearchLabel=presetLabel,presetSearchLabel
-        local setupOK,setupError=pcall(function()setupUI:tick(ctx,widget,blocked,state.language=="pt-BR")end)
+        local setupOK,setupError=pcall(setupUI.tick,setupUI,ctx,widget,blocked,state.language=="pt-BR")
+        -- Map selection sealed the old arena. Do not dispatch any more
+        -- widget intents or read its roster in the remainder of this tick.
+        if setupOK and setupError=="mapTravel" then return end
         if not setupOK then
             if state.setupProblem~=tostring(setupError) then provider.log("UI setup unavailable: "..tostring(setupError)) end
             state.setupProblem=tostring(setupError)
@@ -1669,9 +1743,18 @@ local function tick()
             widget:OSPlus_Close(false)
             pending = nil
         end
+        playHUD(ctx,widget,true,action)
+        return
+    end
+    -- Map travel can retire the world inside consume. Never use the old
+    -- picker after dispatching an item selection into that transition.
+    if widget.PendingReady then
+        playHUD(ctx,widget,false,action)
+        consume(ctx,widget)
         return
     end
     consume(ctx, widget)
+    playHUD(ctx,widget,false,action)
 end
 -- Called synchronously by the session owner's existing game-thread pump.
 -- U1 r1 aborted in UE4SS's deferred-action registry lookup, before a Lua

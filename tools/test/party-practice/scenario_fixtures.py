@@ -22,6 +22,10 @@ function make()
   capture=function(markMutation)CAPTURES=CAPTURES+1;if CAPTURE_MUTATES then markMutation()end;if ON_CAPTURE then ON_CAPTURE()end;if CAPTURE_ERROR then error('capture error')end return DATA end,
   captureRun=function()CAPTURES=CAPTURES+1;if CAPTURE_ERROR then error('capture error')end return DATA end,
   retryEdits=function()return EDITS or {}end,
+  rebindBot=function(saved,old,new)
+   if REBIND_FAILED then error('Bot ownership changed')end
+   for _,row in ipairs(saved.participants)do if row.token==old then row.token=new;return row end end
+  end,
   resetSceneEdits=function()EDITS={}end,
   beforeRetry=function()CHECKS=(CHECKS or 0)+1 end,
   validate=function(saved,mode)
@@ -93,13 +97,76 @@ CASES = {
       RULES[1].steps[1].seconds=.7
       local before=#CALLS
       for i=1,2 do local ok,why=c:retry(false);assert(not ok and why=='confirmRetry' and c:snapshot().retryPending)end
+      local preview=c:snapshot().retryChanges
+      assert(preview.count==1 and preview[1].token=='bot' and preview[1].kind=='wait')
+      assert(preview[1].now==700 and preview[1].restored==200)
+      preview[1].now=999;assert(c:snapshot().retryChanges[1].now==700)
       assert(c:cancelRetry() and not c:snapshot().retryPending and RULES[1].steps[1].seconds==.7)
+      assert(not c:snapshot().retryChanges)
       assert(not c:confirmRetry(false) and not CHECKS and #CALLS==before and PAUSED)
       assert(not c:retry(false));assert(c:confirmRetry(false) and CHECKS==1)
       assert(PAUSED and RULES[1].steps[1].seconds==.2 and c:snapshot().restoreGeneration==1)
       RULES[1].steps[1].seconds=1.3;assert(not c:retry(false));c:start();assert(not c:confirmRetry(false))
       DATA.participants[1].position.x=999;assert(c:retry(true));assert(not PAUSED and RULES[1].steps[1].seconds==1.3)
       assert(c:snapshot().restoreGeneration==2 and CHECKS==2 and SAVED_COPIES[2].participants[1].position.x==10)
+    ''',
+    'removal_keeps_checkpoint_until_new_start':r'''
+      DATA.participants[2].bot=true;DATA.participants[2].botLayout={characterId='Kai'}
+      local c=make();c:edit();c:start();c:edit();c:suspendEdit()
+      c:participantRemoved('temporary');assert(c:snapshot().canRetry)
+      c:participantRemoved('bot');c:edit()
+      assert(c:snapshot().waiting and c:snapshot().canRetry and c:snapshot().saved)
+      DATA.participants[2]=nil;RULES={};c:start();assert(c:snapshot().canRetry)
+      assert(c:retry(false));assert(#SAVED_COPIES[1].participants==1)
+    ''',
+    'two_missing_bots_confirm_cancel_recover_preserve_rules_and_reject_stale_plan':r'''
+      DATA.participants[2]={token='bot',bot=true,botLayout={characterId='Kai'}}
+      DATA.participants[3]={token='second',bot=true,botLayout={characterId='Dubu'}}
+      RULES[2]={bot_token='second',trigger_kind='manual',steps={{target_token='bot'}}}
+      local c=make();c:edit();c:start();c:edit();c:suspendEdit()
+      RULES={};c:participantRemoved('second','Dubu');c:participantRemoved('bot','Kai');c:edit()
+      assert(not c:retry(false));local s=c:snapshot()
+      assert(s.retryChanges.count==2 and s.retryChanges[1].restored=='Kai' and s.retryChanges[2].restored=='Dubu')
+      c:cancelRetry();assert(not c:confirmRetry(false) and count('restore')==0)
+      assert(not c:retry(false));local ok,reason,plan=c:confirmRetry(false)
+      assert(not ok and reason=='restoreBots' and #plan==2 and plan[1].row.characterId=='Kai')
+      assert(c:participantRecreated('bot','new1',plan));REBIND_FAILED=true
+      fail(function()c:participantRecreated('second','new2',plan)end,'ownership')
+      fail(function()c:resumeBotRetry(plan)end,'expired');assert(c:snapshot().canRetry)
+      REBIND_FAILED=nil;assert(not c:retry(false));local _,_,partial=c:confirmRetry(false)
+      assert(#partial==1 and partial[1].token=='second')
+      fail(function()c:participantRecreated('second','new2',plan)end,'expired')
+      assert(c:participantRecreated('second','new2',partial))
+      fail(function()c:resumeBotRetry(plan)end,'expired');assert(c:resumeBotRetry(partial))
+      assert(RULES[1].bot_token=='new1' and RULES[2].bot_token=='new2' and RULES[2].steps[1].target_token=='new1')
+      assert(c:retry(false) and count('restore')==2)
+    ''',
+    'recreated_first_bot_sorts_after_survivor_without_a_false_discard_prompt':r'''
+      DATA.participants[2]={token='bot',bot=true,botLayout={characterId='Kai'}}
+      DATA.participants[3]={token='second',bot=true,botLayout={characterId='Dubu'}}
+      RULES[2]={bot_token='second',trigger_kind='manual'}
+      local c=make();c:edit();c:start();c:edit();c:participantRemoved('bot','Kai')
+      local removed=table.remove(RULES,1)
+      assert(c:participantRecreated('bot','third'))
+      removed.bot_token='third';RULES[2]=removed
+      assert(c:retry(false));assert(not c:snapshot().retryPending and count('restore')==1)
+    ''',
+    'retry_rechecks_survivor_edits_after_async_bot_spawn':r'''
+      DATA.participants[2]={token='bot',bot=true,botLayout={characterId='Kai'}}
+      local c=make();c:edit();c:start();c:edit();c:participantRemoved('bot');RULES={}
+      assert(not c:retry(false));local _,_,plan=c:confirmRetry(false)
+      c:participantRecreated('bot','fresh',plan);EDITS={overtime=true}
+      fail(function()c:resumeBotRetry(plan)end,'changed')
+      assert(count('restore')==0 and c:snapshot().canRetry and not c:retry(false))
+    ''',
+    'bounded_preview_does_not_limit_consent':r'''
+      local c=make();RULES[1].ui={aiReactionMs=125};c:edit();c:start();c:edit()
+      RULES[1].ui.aiReactionMs=75;EDITS={overtime=false,positions={host={x=50}}}
+      assert(not c:retry(false));local preview=c:snapshot().retryChanges
+      assert(#preview==2 and preview.count==3 and preview[1].kind=='reaction')
+      assert(preview[1].now==75 and preview[1].restored==125 and preview[2].kind=='position')
+      EDITS.overtime=true;assert(not c:confirmRetry(false) and count('restore')==0)
+      assert(c:confirmRetry(false) and not c:snapshot().retryChanges)
     ''',
     'confirmation_is_scoped_to_current_mode_edits_and_rules':r'''
       local c=make();c:edit();c:start();c:edit()

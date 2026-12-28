@@ -311,6 +311,16 @@ function prepareCoreRestore()
  return s
 end
 function finishCoreRestore()FUN.finishMap(WORLD,PC,GM,GS)end
+function restoredPreview()
+ local selected=prepareCoreRestore()
+ party.key='party-a'
+ selected.libraryPreview={revision=1,map=selected.id,party=party.key,
+     deadline=os.time()+90,slot=4,bytes='portable',creator='Trainer'}
+ entry.world,entry.pc=WORLD:GetAddress(),PC:GetAddress()
+ finishCoreRestore();finishCoreRestore();finishCoreRestore()
+ assert(entry.stage=='active' and entry.libraryPreview==selected.libraryPreview)
+ return {revision=1,world=WORLD,pc=PC,mapId=selected.id}
+end
 function coreTick()
  assert(CORE_TIMER);for _,ps in ipairs(GS.PlayerArray)do ps:IncrementCharacterLevel(2)end
 end
@@ -479,6 +489,37 @@ CASES = {
         issueAtBoundary(s)
         assert(s.bots[1].point.x==111 and s.bots[1].rawProgression==2367)
     ''',
+    'library_preview_follows_only_the_confirmed_map_request': r'''
+        editLayout();travelCatalog();party.key='party-a'
+        local preview={slot=4,bytes='portable',creator='Trainer',world=WORLD,roster={PC}}
+        M.chooseMap('GTD_Obscura',1,preview)
+        preview.bytes='changed'
+        local x=entry.mapSelection.libraryPreview
+        assert(x.map=='GTD_Obscura' and x.bytes=='portable' and x.party=='party-a')
+        assert(not x.world and not x.roster and not entry.libraryPreview)
+    ''',
+    'library_preview_appears_once_after_restoration_and_cover_exit': r'''
+        local ctx=restoredPreview()
+        entry.visualPending=true;assert(not M.takeLibraryPreview(ctx))
+        entry.visualPending=false
+        local x=M.takeLibraryPreview(ctx)
+        assert(x and x.creator=='Trainer' and x.bytes=='portable' and not M.takeLibraryPreview(ctx))
+    ''',
+    **{'restored_preview_discarded_after_'+reason: """
+        local ctx=restoredPreview()
+        """+change+"""
+        assert(not M.takeLibraryPreview(ctx) and not entry.libraryPreview)
+    """ for reason,change in {
+        'match_assignment':'assignedTravel=true',
+        'native_join':'entry.nativeJoinObserved=true',
+        'home_exit':'entry.menuExitRequested=true',
+        'party_change':"party.key='party-b'",
+        'session_change':'state.revision=2',
+        'controller_change':'entry.pc=entry.pc+1',
+        'map_change':"ctx.mapId='other'",
+        'loss_of_pause':'UNPAUSED=true',
+        'timeout':'entry.libraryPreview.deadline=os.time()',
+    }.items()},
     'real_map_request_rejected_bot_or_party_preserves_pause_and_settings': r'''
         local token=editLayout();travelCatalog();BPAWN.dead=true
         failed(function()M.chooseMap('GTD_Obscura',1)end)

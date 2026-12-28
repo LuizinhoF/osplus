@@ -81,19 +81,81 @@ local function publishEditor(w,steps,index,allowed,canUndo,ai,reactionMs)
         w:OSPlus_SetBotBehavior(ai,reactionMs,step.kind=="move" and step.overlap==true,allowed)
     end
 end
-local function sequenceLabel(step,pt)
+local function abilityName(slot,pt)
+    local names=pt and {[1]="Golpe",[3]="Primária",[2]="Secundária",[4]="Especial"}
+        or {[1]="Strike",[3]="Primary",[2]="Secondary",[4]="Special"}
+    return names[slot] or "?"
+end
+local function canOverlap(steps,index)
+    -- The runtime always finishes the previous route before the next Move.
+    -- Preserve a saved preference in case a Wait or action is inserted later.
+    local step,following=steps[index],steps[index+1]
+    return step~=nil and step.kind=="move" and (not following or following.kind~="move")
+end
+local function sequenceLabel(steps,index,pt,compact)
+    local step=steps[index]
     if step.kind=="wait" then return pt and "Aguardar" or "Wait",tostring(math.floor((step.seconds or 0)*1000+.5)).." ms" end
     if step.kind=="move" then
+        if compact then
+            local overlap=step.overlap and canOverlap(steps,index)
+            return pt and "Mover" or "Move",overlap and (pt and "Em movimento" or "While moving")
+                or (pt and "Aguardar chegada" or "Wait for arrival")
+        end
         local detail=step.overlap and (pt and "Continuar em movimento" or "Continue while walking")
             or (pt and "Até chegar ao destino" or "Continue on arrival")
         return pt and "Mover até o ponto" or "Move to point",detail
     end
-    local names=pt and {[1]="Golpe",[3]="Primária",[2]="Secundária",[4]="Especial"}
-        or {[1]="Strike",[3]="Primary",[2]="Secondary",[4]="Special"}
+    if compact then
+        local aim=step.target_kind=="core" and (pt and "Núcleo" or "Core")
+            or step.target_kind=="point" and (pt and "Ponto marcado" or "Marked point")
+            or (pt and "Eu" or "Me")
+        return abilityName(step.action_slot,pt),(pt and "Mira · " or "Aim · ")..aim
+    end
     local aim=step.target_kind=="core" and (pt and "Na direção do Núcleo" or "Toward the Core")
         or step.target_kind=="point" and (pt and "Ponto fixo na arena" or "Fixed arena point")
         or (pt and "Na minha direção" or "Toward me")
-    return names[step.action_slot] or "?",aim
+    return abilityName(step.action_slot,pt),aim
+end
+local function triggerTiming(rule,pt)
+    local ms=rule.reactionMs or math.floor((rule.delay or 0)*1000+.5)
+    if rule.trigger==4 then
+        return math.max(25,math.min(10000,rule.exitLeadMs or 150))..
+            (pt and " ms antes da saída prevista do Núcleo" or " ms before predicted Core exit")
+    elseif rule.trigger==3 then
+        if ms==0 then return pt and "Quando o Núcleo entrar no alcance" or "When Core enters range" end
+        return ms..(pt and " ms após o Núcleo entrar no alcance" or " ms after Core enters range")
+    elseif rule.trigger==2 then
+        local ability=abilityName(nativeSlots[rule.triggerSlot or 0],pt)
+        if ms==0 then return (pt and "Quando eu usar " or "When I use ")..ability end
+        return ms..(pt and " ms após eu usar " or " ms after I use ")..ability
+    elseif rule.trigger==1 then
+        return ms..(pt and " ms após o início" or " ms after Start")
+    end
+    return pt and "Ao iniciar" or "On Start"
+end
+local function stepTiming(steps,index,trigger,pt)
+    if not steps[index] or steps[index].kind~="action" then return "" end
+    local prior=steps[index-1]
+    if not prior then return trigger end
+    if prior.kind=="move" then
+        if prior.overlap then return pt and "Durante o movimento" or "While moving" end
+        return pt and "Ao chegar" or "On arrival"
+    end
+    if prior.kind=="wait" then
+        local duration=math.floor(prior.seconds*1000+.5).." ms"
+        local move=steps[index-2]
+        if move and move.kind=="move" then
+            if move.overlap then return duration..(pt and " após começar a andar" or " after movement starts") end
+            return duration..(pt and " após a chegada" or " after arrival")
+        end
+        return (pt and "Após esperar " or "After waiting ")..duration
+    end
+    return (pt and "Após " or "After ")..abilityName(prior.action_slot,pt)
+end
+local function publishStepContext(w,steps,index,trigger,pt)
+    if w.OSPlus_SetStudioStepContext then
+        w:OSPlus_SetStudioStepContext(canOverlap(steps,index),stepTiming(steps,index,trigger,pt))
+    end
 end
 local function holdStatus(value,pt)
     if type(value)~="string" then return nil end
@@ -421,16 +483,17 @@ function M.new(p)
         local name=w.SequencePendingName and text(w.SequencePendingName) or ""
         w:OSPlus_ClearSequenceIntent()
         if not page or blocked or self.operation or w.BotPlacing==true or not ctx.ready or revision~=ctx.revision or token~=self.token
-            or not integer(action) or action<1 or action>24 or action>9 and action<15 or generation~=self.sequenceGeneration then return end
+            or not integer(action) or action<1 or action>26 or action>9 and action<15 or generation~=self.sequenceGeneration then return end
         if action~=1 and ctx.canManageShared~=true then return end
         if action>=15 and (ctx.host~=true or self.spawn or not self.visible or not self.editorAllowed) then return end
-        local drag=action==24
-        if drag and (self.ai~=0 or not self.sequenceSignature or not self.editorSteps or w.SessionRevision~=revision
+        local drag,nudge=action==24,action==25 or action==26
+        if (drag or nudge) and (self.ai~=0 or not self.sequenceSignature or not self.editorSteps or w.SessionRevision~=revision
             or w.BotPendingAction~=0 or (w.SetupPendingAction or 0)~=0 or (w.OverlayPendingAction or 0)~=0
             or (w.ScenarioPendingAction or 0)~=0 or w.PendingBusy or w.PendingReady or w.StudioWaiting
             or w.OverlayBusy or w.OverlayPresetBusy or w.OpenRequestReady
-            or not integer(index) or index<1 or index>#self.editorSteps or not integer(destination)
-            or destination<1 or destination>#self.editorSteps or destination==index) then return end
+            or not integer(index) or index<1 or index>#self.editorSteps) then return end
+        if drag and (not integer(destination) or destination<1 or destination>#self.editorSteps or destination==index) then return end
+        if nudge and (ctx.setupHeld~=true or self.editorSteps[index].kind~="wait") then return end
         -- A row click only changes focus. Reuse the displayed scalar recipe
         -- while the host generation and capability scope still match. The BP
         -- keeps its row widgets and route markers, moving just the inline editor.
@@ -440,12 +503,13 @@ function M.new(p)
             index=toggledIndex(self,index)
             w:OSPlus_SelectSequenceStep(index,self.editorStatus)
             publishEditor(w,self.editorSteps,index,self.editorAllowed,#(self.histories[token] or {})>0,self.ai,self.aiReactionMs)
+            publishStepContext(w,self.editorSteps,index,self.editorTiming,pt)
             self.selectedIndex=index
             return
         end
         local ok,why=pcall(function()
             local setup
-            if drag then
+            if drag or nudge then
                 local scenario=p.scenarioSnapshot and p.scenarioSnapshot()
                 if scenario and (scenario.busy or scenario.cleanupPending) then return end
                 setup=p.setupSnapshot()
@@ -461,7 +525,7 @@ function M.new(p)
             assert(snapshot.token==token and recipeKey(steps)==self.sequenceRecipe and (snapshot.ai or 0)==self.ai
                 and reactionFor(snapshot,self.reactions)==self.aiReactionMs,
                 "The sequence changed. Select the step again")
-            if action>=15 and not drag then
+            if action>=15 and action<=23 then
                 assert(snapshot.allowed==true and snapshot.canManageShared~=false,"Selected bot is not ready")
                 if action==19 then
                     assert(ctx.setupHeld==true,"Pause practice to edit bot awakenings")
@@ -485,7 +549,7 @@ function M.new(p)
                 w:OSPlus_SetStatus("")
                 return
             end
-            if self.ai>0 or drag and (snapshot.canManageShared~=true or snapshot.allowed~=true) then return end
+            if self.ai>0 or (drag or nudge) and (snapshot.canManageShared~=true or snapshot.allowed~=true) then return end
             if action~=3 and action~=4 and action~=8 then
                 assert(integer(index) and index>=1 and index<=#steps,"Select an existing step")
             end
@@ -498,7 +562,14 @@ function M.new(p)
             local history=self.histories[token] or {};self.histories[token]=history
             local previous,priorIndex=copy(steps),self.selectedIndex
             local draft=stationary(snapshot) and self.triggerDrafts[token]
-            if action==15 then
+            if nudge then
+                local wait=steps[index]
+                local before=math.floor(wait.seconds*1000+.5)
+                local after=math.max(0,math.min(60000,before+(action==25 and -50 or 50)))
+                if after==before then return end
+                wait.seconds,index=after/1000,priorIndex
+            elseif action==15 then
+                if w.OSPlus_SetStudioStepContext and not canOverlap(steps,index) then return end
                 assert(index==self.selectedIndex and steps[index].kind=="move" and steps[index].point,
                     "Choose a movement destination first")
                 steps[index].overlap=not steps[index].overlap or nil
@@ -637,8 +708,11 @@ function M.new(p)
             if w.OSPlus_ClearStudioStepPoints then w:OSPlus_ClearStudioStepPoints()end
             for i,step in ipairs(steps)do
                 if rebuild then
-                    local label,detail=sequenceLabel(step,pt)
+                    local label,detail=sequenceLabel(steps,i,pt,w.OSPlus_SetStudioStepContext)
                     w:OSPlus_AddSequenceStep(i,label,detail,i==self.selectedIndex,i==executing)
+                    if allowed and step.kind=="wait" and w.OSPlus_SetStudioWait then
+                        w:OSPlus_SetStudioWait(i,math.floor(step.seconds*1000+.5))
+                    end
                 end
                 if step.point and w.OSPlus_SetStudioStepPoint then
                     w:OSPlus_SetStudioStepPoint(i,step.kind=="move" and 3 or 1,step.point.x,step.point.y,step.point.z)
@@ -650,6 +724,13 @@ function M.new(p)
             publishEditor(w,steps,selected,allowed,ai==0 and #history>0,ai,ms)
             self.editorSteps,self.editorAllowed=steps,allowed
             self.sequenceSignature=signature
+        end
+        if w.OSPlus_SetStudioStepContext then
+            local timing=triggerTiming(snapshot,pt)
+            if rebuild or timing~=self.editorTiming then
+                publishStepContext(w,steps,selected,timing,pt)
+                self.editorTiming=timing
+            end
         end
         if w.OSPlus_SetStudioRangePreview then
             local range=snapshot.rangePreview or {}
@@ -673,6 +754,8 @@ function M.new(p)
     end
     function self:stop()
         self:cancelSpawn()
+        self.removal,self.undoRemoval,self.editorTiming=nil,nil,nil
+        self.removedAt=nil
         self.operation,self.scenePlacing,self.routeDirty=nil,nil,nil
         self.editorSteps,self.editorAllowed,self.editorStatus=nil,nil,nil
         self.token,self.epoch,self.generation,self.visible,self.signature,self.advancedSignature=nil,nil,nil,false,nil,nil
@@ -686,6 +769,7 @@ function M.new(p)
     end
     function self:select(token)
         assert(type(token)=="string" and token~="","Bot selection unavailable")
+        self.removal,self.editorTiming=nil,nil
         if self.token then self.selectionByBot[self.token]=self.selectedIndex end
         self:cancelSpawn()
         self.token,self.generation,self.signature,self.advancedSignature=token,nil,nil,nil
@@ -718,11 +802,49 @@ function M.new(p)
     function self:displayScope(ctx,pt)
         return table.concat({tostring(ctx.ready),tostring(ctx.canManageShared),tostring(ctx.setupHeld),tostring(pt)},":")
     end
+    local function canEditLineup(ctx,w,blocked,page)
+        return page and not blocked and ctx.host and ctx.ready and ctx.canManageShared and ctx.setupHeld
+            and not self.spawn and not self.operation and not w.StudioRetryConfirm
+            and not w.BotPlacing and not w.StudioWaiting and not w.OverlayBusy and not w.OverlayPresetBusy
+            and not w.OpenRequestReady and not w.PendingBusy and not w.PendingReady
+            and (w.SequencePendingAction or 0)==0 and (w.SetupPendingAction or 0)==0
+            and (w.OverlayPendingAction or 0)==0 and (w.ScenarioPendingAction or 0)==0
+            and w.SessionRevision==ctx.revision
+    end
+    -- Undo belongs to the roster, even with a different bot selected or no
+    -- remaining bots. A click must match both the published and current edit.
+    local function publishUndo(w,edit,editable)
+        local old=self.undoRemoval
+        local token,name=edit and edit.token or "",edit and edit.name or ""
+        local enabled=token~="" and editable==true and edit.enabled==true
+        if not old or old.token~=token or old.name~=name or old.enabled~=enabled then
+            w:OSPlus_SetStudioUndoRemoval(token,name,enabled)
+            self.undoRemoval={token=token,name=name,enabled=enabled}
+        end
+        return enabled and old and old.enabled and old.token==token and token
+    end
+    local function clearRemoval(w)
+        self.removal=nil
+        if w.OSPlus_SetStudioRemoval then w:OSPlus_SetStudioRemoval(false,"") end
+    end
     function self:tick(ctx,w,blocked,pt)
         local epoch=sessionKey(ctx)
         if self.epoch and self.epoch~=epoch then self:stop() end
         self.epoch=epoch
         local page=w.IsOpen==true and w.ActiveKind==6
+        local undoWidget=(page or self.undoRemoval and self.undoRemoval.token~="") and w.OSPlus_SetStudioUndoRemoval
+        local edit=undoWidget and page and ctx.host and p.removalUndo and p.removalUndo(ctx.revision)
+        local editable=(edit or self.removal or w.BotPendingAction==8 or w.BotPendingAction==14)
+            and canEditLineup(ctx,w,blocked,page)
+        local undoToken
+        if undoWidget then
+            undoToken=publishUndo(w,edit,editable)
+        elseif self.removal then
+            -- Older widgets still send 14 to open a confirmation before 8.
+            if not w.StudioRemoving or self.removal.token~=self.token or self.removal.generation~=self.generation
+                or self.removal.pt~=pt or not editable or self.generation~=p.botRuleGeneration()
+                or w.BotPendingAction~=0 and w.BotPendingAction~=8 then clearRemoval(w) end
+        elseif page and w.StudioRemoving then clearRemoval(w) end
         if self.operation then
             if (w.SequencePendingAction or 0)~=0 then w:OSPlus_ClearSequenceIntent() end
             if w.BotPendingAction~=0 then w:OSPlus_ClearBotIntent() end
@@ -759,18 +881,47 @@ function M.new(p)
                 rule.expectedRecipe=self.sequenceRecipe
             end
             w:OSPlus_ClearBotIntent()
+            if action==15 then return end
             if not page or blocked or ctx.ready~=true or ctx.canManageShared~=true
                 or revision~=ctx.revision or not integer(action) then return end
             if action==2 and ctx.setupHeld==true then
                 w:OSPlus_SetStatus(pt and "Use Iniciar para executar o cenário." or "Use Start to run the setup.")
                 return
             end
-            if action==6 then
+            local undoing=action==14 and undoWidget
+            if undoing then
+                if not undoToken or token~=undoToken then return end
+            elseif action==6 then
                 if not self.spawn or token~="" or rule.characterId~=self.spawn.id or rule.team~=self.spawn.team
                     or revision~=self.spawn.revision then return end
             elseif token~=self.token or not self.token then return end
+            local legacyPrompt=not undoWidget and (action==8 or action==14) and w.OSPlus_SetStudioRemoval
+            if action==14 and not undoing and not legacyPrompt then return end
+            if legacyPrompt or action==8 and undoWidget then
+                if not editable or not self.visible or self.generation~=p.botRuleGeneration() then return end
+                -- A fast native removal can move the next X under a second click.
+                if self.removedAt and os.clock()-self.removedAt<.25 then return end
+                if legacyPrompt and action==8 then
+                    if not self.removal then return end
+                    clearRemoval(w)
+                end
+                local ok,current=pcall(p.botRuleSnapshot,token)
+                if not ok or not current or current.token~=token or not current.allowed or not current.canRemove then
+                    self.generation=nil
+                    return
+                end
+                if action==14 then
+                    self.removal={token=token,generation=self.generation,pt=pt}
+                    w:OSPlus_SetStudioRemoval(true,(pt and "Remover " or "Remove ")..(current.name or "Bot").."?")
+                    return
+                end
+            end
             local previousPlacement,priorIndex
             local ok,err=pcall(function()
+                if undoing then
+                    assert(p.undoRemoval(revision,token),"Bot restoration refused")
+                    return
+                end
                 assert(action>=1 and action<=8 or action==10 or action==11,"Invalid bot action")
                 if capturedPawn and (action==4 or action==5 or action==10 or action==11) then
                     local latest=p.botRuleSnapshot(token)
@@ -866,9 +1017,12 @@ function M.new(p)
             if not ok then
                 p.log("BOT UI request rejected: "..tostring(err))
                 if action==5 or action==10 then self.sequenceSignature=nil end
-                self.sequenceError=tostring(err)
+                if not undoing then self.sequenceError=tostring(err) end
                 local feedback,recognized=presentStatus(tostring(err),pt)
-                if not recognized then feedback=pt and "Ação indisponível. Verifique o bot e tente novamente." or "Action unavailable. Check the bot and try again." end
+                if not recognized then
+                    if undoing then feedback=pt and "Não foi possível restaurar o bot." or "Could not restore the bot."
+                    else feedback=pt and "Ação indisponível. Verifique o bot e tente novamente." or "Action unavailable. Check the bot and try again." end
+                end
                 -- Returning to the source page after a refused floor click
                 -- must preserve the reason. A plain Esc has no feedback.
                 if action==6 and self.spawn then self.spawn.feedback=feedback end
@@ -877,7 +1031,7 @@ function M.new(p)
                 self.sequenceError=nil
                 -- The native UI close path releases held inputs before gameplay.
                 w:OSPlus_Close(true)
-            elseif action==6 or action==8 or action==11 then
+            elseif action==6 or action==8 or action==11 or undoing then
                 self.sequenceError=nil
                 -- The native placement surface has already returned to the
                 -- inspector. Retire the draft without returning to Arena or
@@ -886,10 +1040,20 @@ function M.new(p)
                 if self.token then self.selectionByBot[self.token]=self.selectedIndex end
                 local message=action==6 and ((pt and "Adicionando " or "Adding ")..self.spawn.name.."…")
                     or action==11 and (pt and "Duplicando bot…" or "Duplicating bot…")
+                    or undoing and (pt and "Restaurando bot…" or "Restoring bot…")
                     or (pt and "Removendo bot…" or "Removing bot…")
                 self.operation={kind=action,token=source,message=message,
-                    template=action==6 and self.spawn and self.spawn.template or nil}
+                    template=action==6 and self.spawn and self.spawn.template or nil,
+                    characterId=rule.characterId,team=rule.team}
                 self.spawn,self.token=nil,nil
+                if action==8 then
+                    self.removedAt=os.clock()
+                    -- Removing the last bot leaves the inspector open with no
+                    -- next selection to replace its markers. Retire the route
+                    -- and actor references without querying the removed pawn.
+                    if w.OSPlus_ClearStudioContext then w:OSPlus_ClearStudioContext()
+                    elseif w.OSPlus_ClearStudioStepPoints then w:OSPlus_ClearStudioStepPoints() end
+                end
                 if action==6 and w.OSPlus_ClearBotSpawn then w:OSPlus_ClearBotSpawn() end
                 if w.OSPlus_SetStudioPending then w:OSPlus_SetStudioPending(message);self.operation.visible=true end
                 w:OSPlus_SetStatus("")

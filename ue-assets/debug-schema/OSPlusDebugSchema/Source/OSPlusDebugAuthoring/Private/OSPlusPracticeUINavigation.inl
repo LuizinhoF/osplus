@@ -226,6 +226,167 @@ void Tree(UWidgetBlueprint* P)
     BotTree(T);
 }
 
+// Keep the tab text, icon and selected line inside a single hit target.
+// The line is always allocated, so a tab change cannot shift the contents.
+void SetupTabs(UWidgetTree* T)
+{
+    auto* Strip=Cast<UHorizontalBox>(T->FindWidget(TEXT("StudioTabs")));
+    if(!Strip)
+    {
+        Strip=Widget<UHorizontalBox>(T,TEXT("StudioTabs"));
+        auto* Body=CastChecked<UVerticalBox>(T->FindWidget(TEXT("PopoverBody")));
+        auto* Separator=T->FindWidget(TEXT("StudioTitleRule"));
+        auto* Slot=CastChecked<UVerticalBoxSlot>(Body->InsertChildAt(Body->GetChildIndex(Separator),Strip));
+        Slot->SetPadding({0,6,0,0});
+        Strip->SetVisibility(ESlateVisibility::Collapsed);
+        auto* Atlas=CastChecked<UTexture2D>(CastChecked<UImage>(T->FindWidget(TEXT("DockOverlayEditMark")))->Brush.GetResourceObject());
+        for(const auto& Tab:Tabs)
+        {
+            const FString Key(Tab.Key);
+            auto* B=Widget<UButton>(T,Tab.Key);
+            Training::Put(Strip,B,true)->SetVerticalAlignment(VAlign_Fill);
+            auto* Column=Widget<UVerticalBox>(T,*(Key+TEXT("Body")));
+            Column->SetVisibility(ESlateVisibility::HitTestInvisible);
+            auto* Outer=CastChecked<UButtonSlot>(B->AddChild(Column));
+            Outer->SetPadding(FMargin(0));
+            Outer->SetHorizontalAlignment(HAlign_Fill);
+            auto* Row=Widget<UHorizontalBox>(T,*(Key+TEXT("Face")));
+            auto* Center=Column->AddChildToVerticalBox(Row);
+            Center->SetHorizontalAlignment(HAlign_Center);
+            Center->SetPadding({2,8,2,7});
+            if(Tab.Mark>=0)
+                Training::Put(Row,Training::Art(T,Atlas,Key+TEXT("Mark"),Tab.Mark,19,FLinearColor::White));
+            else
+            {
+                // Two outlined pages. No extra game texture or font glyph.
+                for(const TCHAR* Side:{TEXT("Left"),TEXT("Right")})
+                {
+                    auto* Leaf=Widget<UBorder>(T,*(Key+Side));
+                    Leaf->SetBrush(FSlateRoundedBoxBrush(FLinearColor::Transparent,1.8f,FLinearColor::White,1.6f));
+                    Leaf->SetPadding({4.5f,6.5f});
+                    Training::Put(Row,Leaf);
+                }
+            }
+            Training::Put(Row,Label(T,*(Key+TEXT("Label")),Tab.En,13),false,7);
+            auto* Underline=Widget<UBorder>(T,*(Key+TEXT("Line")));
+            Underline->SetPadding({0,1.25f});
+            Column->AddChildToVerticalBox(Underline);
+        }
+    }
+    // Older migrations reapply a global Studio style on every authoring run.
+    for(const auto& Tab:Tabs)
+    {
+        auto* B=CastChecked<UButton>(T->FindWidget(Tab.Key));
+        B->IsFocusable=false;
+        auto Style=B->WidgetStyle;
+        Style.SetNormalPadding(FMargin(0)).SetPressedPadding(FMargin(0));
+        Style.SetNormal(FSlateRoundedBoxBrush(FLinearColor(.56f,.56f,.56f),0.f));
+        Style.SetHovered(FSlateRoundedBoxBrush(FLinearColor::White,0.f));
+        Style.SetPressed(FSlateRoundedBoxBrush(FLinearColor(.84f,.84f,.84f),0.f));
+        Style.SetDisabled(Style.Normal);
+        B->SetStyle(Style);
+    }
+}
+
+void FinalizeShell(UWidgetBlueprint* P)
+{
+    auto* T=P->WidgetTree.Get();
+    SetupTabs(T);
+    auto* Shell=CastChecked<UBorder>(T->FindWidget(TEXT("Popover")));
+    Shell->SetBrush(FSlateRoundedBoxBrush(FLinearColor(.007f,.016f,.041f,.986f),10.f,
+        FLinearColor(.102f,.181f,.304f),1.4f));
+    Shell->SetPadding({14,10,14,12});
+    CastChecked<UVerticalBoxSlot>(T->FindWidget(TEXT("StudioTitleRule"))->Slot)->SetPadding({0,1,0,8});
+    auto* Header=CastChecked<UHorizontalBox>(T->FindWidget(TEXT("Header")));
+    auto* Back=CastChecked<UButton>(T->FindWidget(TEXT("OverlayBotBack")));
+    Header->ShiftChild(0,Back);
+    CastChecked<UHorizontalBoxSlot>(Back->Slot)->SetPadding({0,0,9,0});
+    auto* Save=CastChecked<UButton>(T->FindWidget(TEXT("StudioSetupSave")));
+    auto* Dock=T->FindWidget(TEXT("OverlayDock"));
+    if(Save->GetParent()!=Header)
+    {
+        Save->RemoveFromParent();
+        auto* SaveSlot=CastChecked<UHorizontalBoxSlot>(Header->InsertChildAt(Header->GetChildIndex(Dock),Save));
+        SaveSlot->SetVerticalAlignment(VAlign_Fill);
+        SaveSlot->SetPadding({6,0,8,0});
+    }
+    // Dock and close share the same footprint, with localized hover text.
+    T->FindWidget(TEXT("OverlayDockLabel"))->SetVisibility(ESlateVisibility::Collapsed);
+    CastChecked<UHorizontalBoxSlot>(T->FindWidget(TEXT("StudioPanelIcon"))->Slot)->SetPadding(FMargin(0));
+    CastChecked<USizeBox>(T->FindWidget(TEXT("DockOverlayDockBox")))->SetWidthOverride(38);
+    for(auto* Key:{TEXT("OverlayDock"),TEXT("CloseButton"),TEXT("OverlayBotBack")})
+    {
+        auto* Control=CastChecked<UButton>(T->FindWidget(Key));
+        auto Style=Control->WidgetStyle;
+        Style.SetNormal(FSlateRoundedBoxBrush(FLinearColor::Transparent,6.f));
+        Style.SetHovered(FSlateRoundedBoxBrush(FLinearColor(.023f,.086f,.135f),6.f,Edge,1.f));
+        Control->SetStyle(Style);
+    }
+
+    // The left half restores the checkpoint. The attached right half only
+    // changes what happens afterwards. Start stays the final primary action.
+    auto* Actions=CastChecked<UHorizontalBox>(T->FindWidget(TEXT("StudioFooterActions")));
+    for(auto* Key:{TEXT("OverlayRetryFooter"),TEXT("StudioRetryMode"),TEXT("OverlayStartFooter")})
+    {
+        auto* Command=CastChecked<UButton>(T->FindWidget(Key));
+        Command->RemoveFromParent();
+        const bool Start=Command->GetFName()==TEXT("OverlayStartFooter");
+        Training::Put(Actions,Command,false,Start?12.f:0.f)->SetVerticalAlignment(VAlign_Fill);
+        if(Start)continue;
+        const bool Retry=Command->GetFName()==TEXT("OverlayRetryFooter");
+        const auto Corners=Retry?FVector4(7,0,0,7):FVector4(0,7,7,0);
+        auto Style=Command->WidgetStyle;
+        Style.SetNormal(FSlateRoundedBoxBrush(FLinearColor(.012f,.032f,.07f),Corners,Edge,1.f));
+        Style.SetHovered(FSlateRoundedBoxBrush(FLinearColor(.022f,.107f,.153f),Corners,Training::Mint,1.f));
+        Style.SetPressed(FSlateRoundedBoxBrush(FLinearColor(.025f,.155f,.178f),Corners));
+        Style.SetDisabled(FSlateRoundedBoxBrush(FLinearColor(.019f,.037f,.067f,.86f),Corners));
+        Command->SetStyle(Style);
+    }
+    CastChecked<USizeBox>(T->FindWidget(TEXT("DockOverlayStartFooterBox")))->SetWidthOverride(122);
+    CastChecked<USizeBox>(T->FindWidget(TEXT("DockOverlayRetryFooterBox")))->SetWidthOverride(118);
+    auto* Mode=CastChecked<UTextBlock>(T->FindWidget(TEXT("StudioRetryModeLabel")));
+    Mode->SetMinDesiredWidth(48);
+    if(!T->FindWidget(TEXT("StudioRetryChevron")))
+    {
+        auto* Atlas=CastChecked<UTexture2D>(CastChecked<UImage>(T->FindWidget(TEXT("DockOverlayEditMark")))->Brush.GetResourceObject());
+        Training::Put(CastChecked<UHorizontalBox>(Mode->GetParent()),
+            Training::Art(T,Atlas,TEXT("StudioRetryChevron"),14,14,Training::Mint),false,5);
+    }
+}
+
+UEdGraphPin* RefreshTabs(Graph& G,UEdGraphPin* E)
+{
+    auto* ShowTabs=HasTabs(G);
+    E=Show(G,E,TEXT("StudioTabs"),ShowTabs);
+    auto* Idle=G.Binary(TEXT("BooleanAND"),OverlayIdle(G),G.Unary(TEXT("Not_PreBool"),G.Get(TEXT("StudioRetryConfirm"))));
+    E=G.Enabled(E,G.Get(TEXT("StudioTabs")),Idle);
+    auto* Title=G.Call(UTextBlock::StaticClass(),TEXT("GetText"),G.Get(TEXT("Title")));
+    E=G.SetText(E,TEXT("Title"),SelectText(G,ShowTabs,OverlayLocalized(G,TEXT("Practice setup"),TEXT("Configurar treino")),
+        Title->GetReturnValuePin()));
+    for(const auto& Tab:Tabs)
+    {
+        const FString Key(Tab.Key);
+        E=G.SetText(E,*(Key+TEXT("Label")),OverlayLocalized(G,Tab.En,Tab.Pt));
+        auto* Here=G.IsKind(G.Get(TEXT("ActiveKind")),Tab.Kind);
+        auto Color=[&](const TCHAR* Picked,const TCHAR* Rest){
+            auto* Select=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectColor"));
+            G.Lit(Select,TEXT("A"),Picked);G.Lit(Select,TEXT("B"),Rest);
+            G.Link(Here,G.Pin(Select,TEXT("bPickA")));
+            return Select->GetReturnValuePin();
+        };
+        auto* Fill=G.Call(UButton::StaticClass(),TEXT("SetBackgroundColor"),G.Get(Tab.Key));
+        G.Link(Color(TEXT("(R=.021,G=.102,B=.144,A=1)"),TEXT("(R=.009,G=.023,B=.054,A=1)")),G.Pin(Fill,TEXT("InBackgroundColor")));
+        E=G.Chain(E,Fill);
+        auto* InkColor=G.Call(UButton::StaticClass(),TEXT("SetColorAndOpacity"),G.Get(Tab.Key));
+        G.Link(Color(TEXT("(R=.096,G=.86,B=.77,A=1)"),TEXT("(R=.5,G=.635,B=.765,A=1)")),G.Pin(InkColor,TEXT("InColorAndOpacity")));
+        E=G.Chain(E,InkColor);
+        auto* Line=G.Call(UBorder::StaticClass(),TEXT("SetBrushColor"),G.Get(*(Key+TEXT("Line"))));
+        G.Link(Color(TEXT("(R=1,G=1,B=1,A=1)"),TEXT("(R=0,G=0,B=0,A=0)")),G.Pin(Line,TEXT("InBrushColor")));
+        E=G.Chain(E,Line);
+    }
+    return E;
+}
+
 // Page only over the visible setup list. In a detail view Slate keeps its
 // normal ScrollBox behavior. One pending intent bounds fast wheel events.
 bool LibraryWheel(UWidgetBlueprint* P,FString& Errors)
@@ -346,12 +507,13 @@ bool Graphs(UWidgetBlueprint* P,FString& Errors)
         auto* E=Show(G,G.Start(),TEXT("OverlayBotBack"),Can);
         E=G.Enabled(E,G.Get(TEXT("OverlayBotBack")),G.Binary(TEXT("BooleanAND"),Can,OverlayIdle(G)));
         E=G.SetText(E,TEXT("OverlayBotBackLabel"),OverlayLocalized(G,TEXT("Back"),TEXT("Voltar")));
-        E=G.SetText(E,TEXT("StudioFieldCaption"),OverlayLocalized(G,TEXT("FIELD"),TEXT("CAMPO")));
+        E=OverlayText(G,E,TEXT("StudioFieldCaption"),TEXT("ARENA"));
         E=G.SetText(E,TEXT("StudioLineupCaption"),OverlayLocalized(G,TEXT("LINEUP"),TEXT("ESCALAÇÃO")));
         E=G.SetText(E,TEXT("StudioLibraryCaption"),OverlayLocalized(G,TEXT("LIBRARY"),TEXT("BIBLIOTECA")));
         E=Show(G,E,TEXT("StudioSetupTools"),G.Get(TEXT("OverlayHost")));
-        for(auto* Key:{TEXT("StudioArena"),TEXT("OverlayArena"),TEXT("OverlayToBots")})
-            E=Show(G,E,Key,G.Unary(TEXT("Not_PreBool"),Can));
+        for(auto* Key:{TEXT("StudioArena"),TEXT("OverlayArena"),TEXT("OverlayToBots"),TEXT("OverlayPresets")})
+            E=G.Visible(E,G.Get(Key),TEXT("Collapsed"));
+        E=RefreshTabs(G,E);
         // Hidden retains each half's width. The highlighted pane is the
         // current dock, and the written action stays put when it changes.
         auto* OnLeft=G.Get(TEXT("OverlayDockLeft"));

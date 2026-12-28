@@ -37,7 +37,7 @@ function obj(p)
   end
   if self.parent then self.removals=(self.removals or 0)+1 end
   if self.parent and self.class==SETTINGS and not retainSectionSlate then
-   for i=1,13 do if self['Key'..i]then self['Key'..i].selecting=false end end
+   for i=1,14 do if self['Key'..i]then self['Key'..i].selecting=false end end
   end
   self.parent=nil
  end
@@ -111,7 +111,7 @@ function widgetLib:Create(w,cls,owner)
  widgetCreates=widgetCreates+1
  widget=obj{class=SETTINGS,world=w,owner=owner}
  widget.WidgetTree=obj{outer=widget}
- for i=1,13 do
+ for i=1,14 do
   local selector=obj{class='/Script/UMG.InputKeySelector',outer=widget.WidgetTree,selecting=false}
   function selector:GetIsSelectingKey()captureReads=(captureReads or 0)+1;return self.selecting end
   widget['Key'..i]=selector
@@ -168,6 +168,49 @@ end
 '''
 
 CASES = {
+    'default controls toggle is available to both players during play and cannot start a trial': '''
+      init();start()
+      local version,label=M.playAccess(nil,1,world,pc)
+      assert(version and label=='F8' and widget.bindings[14].Key.KeyName=='F8' and actor.keys[14].KeyName=='F8')
+      assert(select(2,M.playAccess(version,1,world,pc))==nil)
+      press('F8');ctx.canEditArena=false;press('F8')
+      assert(table.concat(requests,',')=='open_controls,open_controls' and lastMenu=='open_controls' and writes==0)
+      assert(M.playAccess(nil,2,world,pc)==nil and M.playAccess(nil,1,obj(),pc)==nil)
+      M.stop();assert(M.playAccess(nil,1,world,pc)==nil)
+    ''',
+    'legacy F8 owner keeps their action and F9 opens controls without rewriting the profile': r'''
+      readRaw='OSPlusPracticeHotkeys=2\nreset_cooldowns=0:F8\nfill_energy=0:\nrespawn_core=0:\nswitch_team=2:F10\n'
+      init();start();assert(actor.keys[14].KeyName=='F9' and writes==0)
+      press('F8');press('F9');assert(table.concat(requests,',')=='reset_cooldowns,open_controls')
+      assert(select(2,M.playAccess(nil,1,world,pc))=='F9')
+      set(14,'K',3);assert(savedRaw:find('open_controls=3:K',1,true))
+      assert(select(2,M.playAccess(nil,1,world,pc))=='Ctrl+Shift+K')
+      press('F9');held={LeftControl=true,LeftShift=true};press('K');assert(#requests==3 and requests[3]=='open_controls')
+    ''',
+    'native F8 conflict chooses F9 and a new conflict cannot activate either key': '''
+      nativeKeys.F8=true;init();start();press('F8');press('F9')
+      assert(#requests==1 and requests[1]=='open_controls' and widget.bindings[14].Key.KeyName=='F9')
+      nativeKeys.F9=true;press('F9');assert(#requests==1 and select(2,M.playAccess(nil,1,world,pc))=='')
+    ''',
+    'both defaults in use leaves controls assignable while unpaused without a hidden shortcut': '''
+      nativeKeys.F8=true;nativeKeys.F9=true;init();start();press('F8');press('F9')
+      assert(#requests==0 and select(2,M.playAccess(nil,1,world,pc))=='' and writes==0)
+      set(14,'K',0);press('K');assert(requests[1]=='open_controls')
+      set(14,'',0);press('K');assert(#requests==1 and savedRaw:find('open_controls=0:',1,true))
+    ''',
+    'an explicitly cleared HUD shortcut remains cleared on restart': r'''
+      readRaw='OSPlusPracticeHotkeys=2\nreset_cooldowns=0:\nfill_energy=0:\nrespawn_core=0:\nswitch_team=2:F10\nopen_controls=0:\n'
+      init();start();press('F8');press('F9')
+      assert(#requests==0 and actor.keys[14].KeyName=='None' and writes==0)
+    ''',
+    'commands notify an armed HUD to close while captured and conflicting keys never change it': '''
+      init();start();set(1,'K',0)
+      local version,_,before=M.playAccess(nil,1,world,pc)
+      press('F8');assert(select(3,M.playAccess(version,1,world,pc))==before)
+      blocked=true;press('K');blocked=false;events.OSPlus_BindingCapture(widget,14,true);press('F8')
+      events.OSPlus_BindingCapture(widget,14,false);assert(#requests==1)
+      press('K');assert(select(3,M.playAccess(version,1,world,pc))==1 and requests[2]=='reset_cooldowns')
+    ''',
     'trial panel restores the existing Start and Retry chords and invalidates on rebind': r'''
       init();start();set(5,'F5',2);set(7,'Period',0)
       local v,a,b=M.trialKeys(nil)
@@ -200,7 +243,7 @@ CASES = {
     ''',
     'menu bindings are unbound on an existing seven-action profile without rewriting it': r'''
       readRaw='OSPlusPracticeHotkeys=2\nreset_cooldowns=3:K\nfill_energy=0:\nrespawn_core=0:\nswitch_team=2:F10\nrun_bot_rule=1:F11\nstop_bot_rules=1:F12\nretry_setup=6:F9\n'
-      init();start();assert(writes==0 and #widget.bindings==13 and #actor.keys==13)
+      init();start();assert(writes==0 and #widget.bindings==14 and #actor.keys==14)
       for i=8,13 do assert(actor.keys[i].KeyName=='None' and widget.bindings[i].Key.KeyName=='None')end
       set(13,'F8',1);assert(savedRaw:find('retry_setup=6:F9',1,true) and savedRaw:find('open_train=1:F8',1,true))
     ''',
@@ -294,10 +337,10 @@ CASES = {
     'detached owned section is reused after native container replacement': "init();local first=widget;first:RemoveFromParent();panel.KeybindingVerticalBox=panelBox();nativeRows();M.attach(panel);assert(widget==first and widgetCreates==1 and #panel.KeybindingVerticalBox.children==6 and panel.KeybindingVerticalBox.children[6]==first)",
     'foreign panel rebuild cannot move or replace the current local section': "init();local first=widget;local other=obj{class=NATIVE,world=world,owner=obj(),KeybindingVerticalBox=panelBox()};rebuild(other);assert(widget==first and box.children[6]==first and not first.removals and widgetCreates==1 and #other.KeybindingVerticalBox.children==5)",
     'failed owned append reports failure without removing native children': "init();nativeRows();local rows=panel.KeyBindingEntries;failAppend=true;hooks[NATIVE..':InitializeKeyBindings'](panel);assert(#logs==1 and box.children[1]==widget and #box.children==6);for i,row in ipairs(rows)do assert(box.children[i+1]==row and not row.removals)end;failAppend=false;M.attach(panel);assert(box.children[6]==widget and widgetCreates==1)",
-    'legacy four-action config preserves bindings and adds unbound actions': r"readRaw='OSPlusPracticeHotkeys=1\nreset_cooldowns=0:F12\nfill_energy=1:F8\nrespawn_core=0:\nswitch_team=2:F10\n';init();assert(#widget.bindings==13 and widget.bindings[1].Key.KeyName=='F12' and widget.bindings[5].Key.KeyName=='None' and widget.bindings[6].Key.KeyName=='None' and widget.bindings[7].Key.KeyName=='None' and writes==0)",
-    'host programmable Start and Stop all bots keep the original profile keys': "init();start();set(5,'F11',1);set(6,'F12',1);held.LeftShift=true;press('F11');press('F12');assert(requests[1]=='run_bot_rule' and requests[2]=='stop_bot_rules' and #actor.keys==13)",
+    'legacy four-action config preserves bindings and adds unbound actions': r"readRaw='OSPlusPracticeHotkeys=1\nreset_cooldowns=0:F12\nfill_energy=1:F8\nrespawn_core=0:\nswitch_team=2:F10\n';init();assert(#widget.bindings==14 and widget.bindings[1].Key.KeyName=='F12' and widget.bindings[5].Key.KeyName=='None' and widget.bindings[6].Key.KeyName=='None' and widget.bindings[7].Key.KeyName=='None' and writes==0)",
+    'host programmable Start and Stop all bots keep the original profile keys': "init();start();set(5,'F11',1);set(6,'F12',1);held.LeftShift=true;press('F11');press('F12');assert(requests[1]=='run_bot_rule' and requests[2]=='stop_bot_rules' and #actor.keys==14)",
     'retry setup is programmable and dispatches only for host': "init();start();set(7,'K',3);held.LeftShift=true;held.LeftControl=true;press('K');assert(requests[1]=='retry_setup' and savedRaw:find('retry_setup=3:K',1,true));ctx.canEditArena=false;press('K');assert(#requests==1)",
-    'existing six-action profile keeps all chords and adds unbound retry': r"readRaw='OSPlusPracticeHotkeys=2\nreset_cooldowns=3:K\nfill_energy=0:\nrespawn_core=0:\nswitch_team=2:F10\nrun_bot_rule=1:F11\nstop_bot_rules=1:F12\n';init();assert(writes==0 and #widget.bindings==13 and M.status().bindings.run_bot_rule.key=='F11' and M.status().bindings.reset_cooldowns.mod==3 and M.status().bindings.retry_setup.key=='')",
+    'existing six-action profile keeps all chords and adds unbound retry': r"readRaw='OSPlusPracticeHotkeys=2\nreset_cooldowns=3:K\nfill_energy=0:\nrespawn_core=0:\nswitch_team=2:F10\nrun_bot_rule=1:F11\nstop_bot_rules=1:F12\n';init();assert(writes==0 and #widget.bindings==14 and M.status().bindings.run_bot_rule.key=='F11' and M.status().bindings.reset_cooldowns.mod==3 and M.status().bindings.retry_setup.key=='')",
     'guest cannot route bot run or stop through forged keyboard input': "init();start();set(5,'F11',1);set(6,'F12',1);ctx.canEditArena=false;held.LeftShift=true;press('F11');press('F12');assert(#requests==0)",
     'new bot chord conflicts with an existing Practice chord': "init();set(5,'F12',1);set(6,'F12',1);assert(writes==1 and widget.message:find('already used'))",
     'bot capture suppresses all hotkeys until native capture finishes': "init();start();set(5,'F11',1);events.OSPlus_BindingCapture(widget,5,true);held.LeftShift=true;press('F11');assert(#requests==0);events.OSPlus_BindingCapture(widget,5,false);press('F11');assert(requests[1]=='run_bot_rule')",
@@ -320,12 +363,12 @@ CASES = {
     'hard preparation failure is reported once without repeated native work': "objects[NATIVE]=nil;M.init(provider);assert(not M.prepare());local count=engineCalls;for i=1,20 do assert(not M.prepare())end;assert(engineCalls==count and #logs==1 and scans==0 and M.status().preparation=='failed')",
     'input cannot arm before game-thread preparation completes': "M.init(provider);assert(not pcall(start) and spawns==0);assert(M.prepare());start();assert(actor.Active)",
     'completed preparation is scalar only and native rebuild owns later attachment': "init();local count=engineCalls;for i=1,100 do assert(M.prepare())end;assert(engineCalls==count and scans==1);local first=widget;hooks[NATIVE..':InitializeKeyBindings'](panel);assert(widget==first and scans==1)",
-    'default Ctrl F10 switches own team and other actions start unbound': "init();start();held.LeftControl=true;press('F10');assert(requests[1]=='switch_team' and #requests==1 and widget.bindings[1].Key.KeyName=='None')",
+    'default Ctrl F10 switches own team and reset cooldowns starts unbound': "init();start();held.LeftControl=true;press('F10');assert(requests[1]=='switch_team' and #requests==1 and widget.bindings[1].Key.KeyName=='None')",
     'unmodified key cannot trigger the configured modifier chord': "init();start();press('F10');held.LeftAlt=true;press('F10');assert(#requests==0)",
     'multiple held modifiers never trigger a single modifier binding': "init();start();held.LeftControl=true;held.LeftShift=true;press('F10');assert(#requests==0)",
     'successful save updates section and active actor': "init();start();set(1,'F12',0);press('F12');assert(requests[1]=='reset_cooldowns' and savedRaw:find('reset_cooldowns=0:F12',1,true) and actor.keys[1].KeyName=='F12')",
     'saved file round trip restores exact single modifier chords': "init();set(2,'F8',1);readRaw=savedRaw;assert(readRaw:find('fill_energy=1:F8',1,true));local saved=readRaw;assert(saved:find('switch_team=2:F10',1,true))",
-    'disk failure preserves old chord and shows save error': "init();start();failSave=true;set(4,'F8',0);held.LeftControl=true;press('F10');assert(#requests==1 and actor.keys[4].KeyName=='F10' and widget.message:find('Could not save'))",
+    'disk failure preserves old chord and shows save error': "init();start();failSave=true;set(4,'F7',0);held.LeftControl=true;press('F10');assert(#requests==1 and actor.keys[4].KeyName=='F10' and widget.message:find('Could not save'))",
     'native game key is rejected without changing native mappings': "init();nativeKeys.W=true;set(1,'W',2);assert(writes==0 and nativeKeys.W and widget.message:find('game control'))",
     'duplicate Practice chord is rejected but another modifier is distinct': "init();set(1,'F10',2);assert(writes==0);set(1,'F10',1);assert(writes==1)",
     'F7 has no default action and can be assigned to a Practice shortcut': "init();start();press('F7');assert(#requests==0);set(7,'F7',0);assert(writes==1 and savedRaw:find('retry_setup=0:F7',1,true));press('F7');assert(#requests==1 and requests[1]=='retry_setup')",
@@ -336,7 +379,7 @@ CASES = {
     'press-time chord remains complete after modifiers were released before callback': "init();held={};slateHeld={};set(1,'K',3);assert(writes==1 and M.status().bindings.reset_cooldowns.mod==3 and widget.bindings[1].bShift and widget.bindings[1].bCtrl)",
     'press-time chord does not gain modifiers pressed after its key-down': "init();slateHeld={LeftControl=true,LeftShift=true};set(1,'K',0);assert(writes==1 and M.status().bindings.reset_cooldowns.mod==0 and not widget.bindings[1].bCtrl and not widget.bindings[1].bShift)",
     'clear is persisted as unbound and disables the action': "init();start();set(4,'',0);held.LeftControl=true;press('F10');assert(#requests==0 and savedRaw:find('switch_team=0:',1,true))",
-    'guest may reset own cooldowns and energy but not respawn Core': "init();start();ctx.canEditArena=false;set(1,'F12',0);set(2,'F8',0);set(3,'F9',0);press('F12');press('F8');press('F9');assert(#requests==2 and requests[2]=='fill_energy' and M.status().rejected==1)",
+    'guest may reset own cooldowns and energy but not respawn Core': "init();start();ctx.canEditArena=false;set(1,'F12',0);set(2,'F7',0);set(3,'F9',0);press('F12');press('F7');press('F9');assert(#requests==2 and requests[2]=='fill_energy' and M.status().rejected==1)",
     'host may respawn Core': "init();start();set(3,'F9',0);press('F9');assert(requests[1]=='respawn_core')",
     'settings or typing guard prevents gameplay action': "init();start();held.LeftControl=true;blocked=true;press('F10');assert(#requests==0 and M.status().rejected==1)",
     'selection capture prevents input until capture closes': "init();start();held.LeftControl=true;events.OSPlus_BindingCapture(widget,1,true);press('F10');events.OSPlus_BindingCapture(widget,1,false);press('F10');assert(#requests==1)",
@@ -378,8 +421,8 @@ CASES = {
     'changed owner retains cleanup receipt rather than altering another actor': "init();start();actor.owner=obj();assert(not pcall(M.stop));assert(M.status().active and not actor.destroying);actor.owner=pc;M.stop();assert(actor.destroying)",
     'localized labels follow current native game language': "language='pt-BR';init();assert(widget.pt);set(1,'F6',0);assert(widget.message:find('reservada'))",
     'real file save persists strict chords without temporary residue': "provider.readConfig=nil;provider.writeConfig=nil;provider.configPath=TEMP_CONFIG;init();set(1,'F12',0);local f=assert(io.open(TEMP_CONFIG,'rb'));local raw=f:read('*a');f:close();assert(raw:find('reset_cooldowns=0:F12',1,true) and not io.open(TEMP_CONFIG..'.pending','rb') and not io.open(TEMP_CONFIG..'.previous','rb'))",
-    'real file existing backup blocks replacement without losing either file': "provider.readConfig=nil;provider.writeConfig=nil;provider.configPath=TEMP_CONFIG;init();set(1,'F12',0);local f=assert(io.open(TEMP_CONFIG..'.previous','wb'));f:write('prior recovery');f:close();set(2,'F8',0);f=assert(io.open(TEMP_CONFIG,'rb'));local raw=f:read('*a');f:close();assert(raw:find('fill_energy=0:',1,true) and M.status().bindings.fill_energy.key=='' and #logs==1);f=assert(io.open(TEMP_CONFIG..'.previous','rb'));assert(f:read('*a')=='prior recovery');f:close()",
-    'real file failed final rename restores old file and active bindings': "provider.readConfig=nil;provider.writeConfig=nil;provider.configPath=TEMP_CONFIG;init();set(1,'F12',0);local rename=os.rename;os.rename=function(a,b)if a==TEMP_CONFIG..'.pending'then return nil,'simulated final rename failure'end;return rename(a,b)end;set(2,'F8',0);os.rename=rename;local f=assert(io.open(TEMP_CONFIG,'rb'));local raw=f:read('*a');f:close();assert(raw:find('fill_energy=0:',1,true) and M.status().bindings.fill_energy.key=='' and not io.open(TEMP_CONFIG..'.previous','rb'));set(2,'F8',0);assert(M.status().bindings.fill_energy.key=='F8')",
+    'real file existing backup blocks replacement without losing either file': "provider.readConfig=nil;provider.writeConfig=nil;provider.configPath=TEMP_CONFIG;init();set(1,'F12',0);local f=assert(io.open(TEMP_CONFIG..'.previous','wb'));f:write('prior recovery');f:close();set(2,'F7',0);f=assert(io.open(TEMP_CONFIG,'rb'));local raw=f:read('*a');f:close();assert(raw:find('fill_energy=0:',1,true) and M.status().bindings.fill_energy.key=='' and #logs==1);f=assert(io.open(TEMP_CONFIG..'.previous','rb'));assert(f:read('*a')=='prior recovery');f:close()",
+    'real file failed final rename restores old file and active bindings': "provider.readConfig=nil;provider.writeConfig=nil;provider.configPath=TEMP_CONFIG;init();set(1,'F12',0);local rename=os.rename;os.rename=function(a,b)if a==TEMP_CONFIG..'.pending'then return nil,'simulated final rename failure'end;return rename(a,b)end;set(2,'F7',0);os.rename=rename;local f=assert(io.open(TEMP_CONFIG,'rb'));local raw=f:read('*a');f:close();assert(raw:find('fill_energy=0:',1,true) and M.status().bindings.fill_energy.key=='' and not io.open(TEMP_CONFIG..'.previous','rb'));set(2,'F7',0);assert(M.status().bindings.fill_energy.key=='F7')",
     'real invalid saved file is preserved byte for byte on initialization': "provider.readConfig=nil;provider.writeConfig=nil;provider.configPath=TEMP_CONFIG;local f=assert(io.open(TEMP_CONFIG,'wb'));f:write('unrecognized previous data');f:close();init();f=assert(io.open(TEMP_CONFIG,'rb'));assert(f:read('*a')=='unrecognized previous data');f:close();assert(#logs==1 and not io.open(TEMP_CONFIG..'.pending','rb'))",
 }
 

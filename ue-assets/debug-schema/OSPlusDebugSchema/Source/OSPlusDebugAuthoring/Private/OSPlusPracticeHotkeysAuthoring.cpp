@@ -287,7 +287,7 @@ FEdGraphPinType Chord() { return Type(UEdGraphSchema_K2::PC_Struct,FInputChord::
 constexpr int32 MenuStart = 7;
 const TCHAR* KeyNames[]={
     TEXT("Key1"),TEXT("Key2"),TEXT("Key3"),TEXT("Key4"),TEXT("Key5"),TEXT("Key6"),TEXT("Key7"),
-    TEXT("Key8"),TEXT("Key9"),TEXT("Key10"),TEXT("Key11"),TEXT("Key12"),TEXT("Key13")};
+    TEXT("Key8"),TEXT("Key9"),TEXT("Key10"),TEXT("Key11"),TEXT("Key12"),TEXT("Key13"),TEXT("Key14")};
 struct ShortcutLabel { const TCHAR* En; const TCHAR* Pt; const TCHAR* TipEn; const TCHAR* TipPt; };
 const ShortcutLabel Shortcuts[]={
     {TEXT("Reset cooldowns"),TEXT("Reiniciar recargas"),TEXT("Reset your cooldowns."),TEXT("Reinicia suas recargas.")},
@@ -302,7 +302,8 @@ const ShortcutLabel Shortcuts[]={
     {TEXT("Maps"),TEXT("Mapas"),TEXT("Host only. Choose a map."),TEXT("Somente anfitrião. Escolha o mapa.")},
     {TEXT("Edit bots"),TEXT("Editar bots"),TEXT("Host only. Edit the selected bot's actions and timing."),TEXT("Somente anfitrião. Edite as ações do bot selecionado e quando executá-las.")},
     {TEXT("Set up"),TEXT("Configurar treino"),TEXT("Set your level. The host can adjust all levels and placement."),TEXT("Escolha seu nível. O anfitrião pode ajustar os níveis e as posições de todos.")},
-    {TEXT("Drills"),TEXT("Exercícios"),TEXT("Host only. Choose a drill."),TEXT("Somente anfitrião. Escolha um exercício.")}
+    {TEXT("Drills"),TEXT("Exercícios"),TEXT("Host only. Choose a drill."),TEXT("Somente anfitrião. Escolha um exercício.")},
+    {TEXT("Practice controls"),TEXT("Controles de treino"),TEXT("Show or hide practice controls during play."),TEXT("Mostra ou oculta os controles de treino durante o jogo.")}
 };
 static_assert(UE_ARRAY_COUNT(Shortcuts)==UE_ARRAY_COUNT(KeyNames),"Every Practice shortcut needs localized labels");
 template<typename Callback> void ForEachSettingsText(Callback Apply)
@@ -323,7 +324,7 @@ bool ActorGraph(UBlueprint* BP,FString& Errors)
     Declare(BP,TEXT("OSPlus_Configure"),{{TEXT("Controller"),Obj(APlayerController::StaticClass())},{TEXT("ScopeEpoch"),Int()}});
     Declare(BP,TEXT("OSPlus_SetKeys"),{
         {TEXT("InKey1"),Key()},{TEXT("InKey2"),Key()},{TEXT("InKey3"),Key()},{TEXT("InKey4"),Key()},{TEXT("InKey5"),Key()},{TEXT("InKey6"),Key()},{TEXT("InKey7"),Key()},
-        {TEXT("InKey8"),Key()},{TEXT("InKey9"),Key()},{TEXT("InKey10"),Key()},{TEXT("InKey11"),Key()},{TEXT("InKey12"),Key()},{TEXT("InKey13"),Key()}});
+        {TEXT("InKey8"),Key()},{TEXT("InKey9"),Key()},{TEXT("InKey10"),Key()},{TEXT("InKey11"),Key()},{TEXT("InKey12"),Key()},{TEXT("InKey13"),Key()},{TEXT("InKey14"),Key()}});
     Declare(BP,TEXT("OSPlus_Stop"),{});
     Declare(BP,TEXT("OSPlus_HotkeyPressed"),{{TEXT("PressedKey"),Key()},{TEXT("ScopeEpoch"),Int()}});
     if(!Compile(BP,Errors)) return false;
@@ -492,7 +493,7 @@ bool SettingsGraph(UWidgetBlueprint* BP,FString& Errors)
     State(BP,TEXT("CaptureActionIndex"),Int(),TEXT("0"));State(BP,TEXT("PendingActionIndex"),Int(),TEXT("0"));State(BP,TEXT("PendingChordValid"),Bool(),TEXT("false"));State(BP,TEXT("PendingChord"),Chord());State(BP,TEXT("ResolvedChord"),Chord());
     Declare(BP,TEXT("OSPlus_SetBindings"),{
         {TEXT("Binding1"),Chord()},{TEXT("Binding2"),Chord()},{TEXT("Binding3"),Chord()},{TEXT("Binding4"),Chord()},{TEXT("Binding5"),Chord()},{TEXT("Binding6"),Chord()},{TEXT("Binding7"),Chord()},
-        {TEXT("Binding8"),Chord()},{TEXT("Binding9"),Chord()},{TEXT("Binding10"),Chord()},{TEXT("Binding11"),Chord()},{TEXT("Binding12"),Chord()},{TEXT("Binding13"),Chord()}});
+        {TEXT("Binding8"),Chord()},{TEXT("Binding9"),Chord()},{TEXT("Binding10"),Chord()},{TEXT("Binding11"),Chord()},{TEXT("Binding12"),Chord()},{TEXT("Binding13"),Chord()},{TEXT("Binding14"),Chord()}});
     Declare(BP,TEXT("OSPlus_BindingRequested"),{{TEXT("ActionIndex"),Int()},{TEXT("SelectedChord"),Chord()}});
     Declare(BP,TEXT("OSPlus_BindingCapture"),{{TEXT("ActionIndex"),Int()},{TEXT("Selecting"),Bool()}});
     Declare(BP,TEXT("OSPlus_SetStatus"),{{TEXT("Message"),Str()},{TEXT("ActionIndex"),Int()}});
@@ -786,7 +787,7 @@ FString UOSPlusPracticeHotkeysAuthoringLibrary::TestPracticeHotkeys()
     Configure(PC,7);
     Check(Flag(Input,TEXT("Active")) && Number(Input,TEXT("Epoch"))==7 && Input->InputComponent && PC->IsInputComponentInStack(Input->InputComponent),TEXT("local owner enables one input component"));
     Configure(PC,8); Check(Number(Input,TEXT("Epoch"))==7,TEXT("configured scope is immutable"));
-    const FKey Keys[]={EKeys::F7,EKeys::F8,EKeys::F9,EKeys::F10,EKeys::F11,EKeys::F12,EKeys::K,EKeys::A,EKeys::B,EKeys::C,EKeys::D,EKeys::E,EKeys::F};
+    const FKey Keys[]={EKeys::F7,EKeys::F8,EKeys::F9,EKeys::F10,EKeys::F11,EKeys::F12,EKeys::K,EKeys::A,EKeys::B,EKeys::C,EKeys::D,EKeys::E,EKeys::F,EKeys::G};
     static_assert(UE_ARRAY_COUNT(Keys)==UE_ARRAY_COUNT(KeyNames),"Publish each key in the editor test");
     Invoke(Input,TEXT("OSPlus_SetKeys"),[&](UFunction* Fn,void* Params)
     {
@@ -830,7 +831,7 @@ FString UOSPlusPracticeHotkeysAuthoringLibrary::TestPracticeHotkeys()
         auto* RetryLabel=CastChecked<UTextBlock>(Widget->WidgetTree->FindWidget(TEXT("Label7")));
         Check(RetryLabel->GetText().ToString()==(Portuguese?TEXT("Repetir cenário"):TEXT("Retry setup"))&&RetryLabel->GetToolTipText().ToString().Contains(Portuguese?TEXT("Somente anfitrião"):TEXT("Host only")),TEXT("Retry has a localized label and explicit shared authority"));
     }
-    for(int32 Index:{13,1,0}){
+    for(int32 Index:{14,1,0}){
         Invoke(Widget,TEXT("OSPlus_SetStatus"),[&](UFunction* Fn,void* Params){
             FindFProperty<FIntProperty>(Fn,TEXT("ActionIndex"))->SetPropertyValue_InContainer(Params,Index);
             *FindFProperty<FStrProperty>(Fn,TEXT("Message"))->ContainerPtrToValuePtr<FString>(Params)=TEXT("Already in use");
@@ -926,5 +927,5 @@ FString UOSPlusPracticeHotkeysAuthoringLibrary::TestPracticeHotkeys()
     }
     Check(!Flag(Widget,TEXT("SettingBindings")),TEXT("cleared display feedback guard resets"));
     if(!Errors.IsEmpty()) return TEXT("ERROR hotkey controls: ")+Errors;
-    return TEXT("PASS: saved stock Actor/UserWidget; 13 shortcuts including six menus with inline feedback; one nonconsuming key-pressed binding; no Tick/replication/auto-input; invalid/immutable scopes; EnableInput/Stop stack ownership; native 25/75 row and first-key alignment; centered down-only noninteractive key text; native typography and brush states; native punctuation glyphs; Ctrl+K both release orders and multiple modifiers through stock Slate callbacks; Escape/focus-loss cancellation; localized capture/unbound display; template immutability; icon clear hidden when unbound");
+    return TEXT("PASS: saved stock Actor/UserWidget; 14 shortcuts including six menus and practice controls with inline feedback; one nonconsuming key-pressed binding; no Tick/replication/auto-input; invalid/immutable scopes; EnableInput/Stop stack ownership; native 25/75 row and first-key alignment; centered down-only noninteractive key text; native typography and brush states; native punctuation glyphs; Ctrl+K both release orders and multiple modifiers through stock Slate callbacks; Escape/focus-loss cancellation; localized capture/unbound display; template immutability; icon clear hidden when unbound");
 }

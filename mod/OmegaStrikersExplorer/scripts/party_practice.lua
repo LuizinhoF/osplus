@@ -614,6 +614,7 @@ local function stopMovement()
 end
 local function stopAbilitySlots()
     savedSetup.resumeAfterChange=nil
+    if entry then entry.removedBots=nil end
     if hotkeys then pcall(hotkeys.stop) end
     if savedSetup.runtime then
         local ok,clean,why=pcall(savedSetup.runtime.stop,savedSetup.runtime,"Practice session ended")
@@ -2030,6 +2031,7 @@ local function progress(transport)
         log("MAP full_arena_ready=" .. selected.id .. " world=" .. entry.mapName
             .. " driver_preserved=true selections_restored=true core=" .. tostring(selected.hadCore)
             .. " bots=" .. #(selected.bots or {}) .. " role="..entry.role)
+        entry.libraryPreview=selected.libraryPreview
         entry.mapSelection = nil
     end
     entry.stage, state.stage = "active", "active"
@@ -2307,6 +2309,7 @@ function M.uiContext()
         and not entry.botRemoval and (host or network and network.ready()) or false
     return {world=world, pc=pc, ps=ps, revision=state.revision, ready=ready, pawnPath=path(pawn),setupHeld=setupHeld,
         requestRejected=requestRejected,host=host,
+        libraryPreviewPending=entry.libraryPreview~=nil and not entry.visualPending,
         characterHudReady=ready and entry.hudReadyPawn == path(pawn) and entry.hudReadyPlayerState == path(ps),
         canCharacter=ready and (host or not setupHeld) and not entry.visualPending and not entry.botSpawn and not entry.botSelection and not entry.botRemoval,
         canAwakening=personal,canPersonal=personal,
@@ -2592,7 +2595,7 @@ function M.ensureScenario()
                 return H.GetKismetSystemLibrary():GetFrameCount(),H.GetGameplayStatics():GetRealTimeSeconds(w)
             end,
             setupPauseChanged=practiceUI and practiceUI.setupPauseChanged,
-            layoutCheckpoint=M.layoutCheckpoint,
+            layoutCheckpoint=M.layoutCheckpoint,captureBot=M.captureBot,
             partyKey=function()return assert(party and party.key,"Native party is unavailable")end,
             captureRules=M.captureScenarioRules,coreFloor=M.coreFloor,
             validateRetryRules=function(specs)return M.ensureBotRules():validateStart(specs,true)end,
@@ -2651,7 +2654,7 @@ function M.scenarioAction(kind,revision,forStart)
     if kind~="coreValidate" then entry.scenarioFailure=nil end
     local saved=M.ensureScenario()
     local setting=kind=="retryMode" or kind=="coreSpeed" or kind=="coreReset" or kind=="coreLoad" or kind=="coreValidate"
-    local retry=kind=="retry" or kind=="confirmRetry"
+    local retry=kind=="retry" or kind=="confirmRetry" or kind=="resumeBotRetry"
     assert(setting or kind=="save" or retry or kind=="start" or kind=="edit","Unsupported saved setup action")
     assert(kind=="start" or not M.queueChanging(),"Finish changing queues before starting or retrying")
     if setting then return saved:configure(kind,forStart)end
@@ -2668,9 +2671,14 @@ function M.scenarioAction(kind,revision,forStart)
         assert(not arenaServices.retryLookups,"A setup reset is already running")
         arenaServices.retryLookups={}
     end
-    local invoked,ok,why=pcall(saved[kind],saved,runNow or kind=="save" and forStart==true)
+    local argument=kind=="resumeBotRetry" and forStart or runNow or kind=="save" and forStart==true
+    local invoked,ok,why,plan=pcall(saved[kind],saved,argument)
     if retry then arenaServices.retryLookups=nil end
     if invoked and retry and not ok and (why=="confirmRetry" or why=="retryCancelled") then return false,why end
+    if invoked and retry and not ok and why=="restoreBots" then
+        if not saved:snapshot(false).waiting then saved:edit() end
+        return M.restoreRemovedBots(plan,revision,1)
+    end
     if invoked and ok then
         entry.scenarioFailure=nil
         -- A successful restore verified the exact same pawns, owners, skins,
@@ -2958,12 +2966,22 @@ function M.botRuleAction(kind,token,rule,revision)
         -- and release our pause before retiring any helper or destroying a
         -- pawn. A refusal must not leave an untracked native operation.
         local adapter=M.ensureControls()
+        local removed
+        if not (rule and rule.layout)then
+            for _,row in ipairs(setup.roster)do
+                if row.token==token and row.isBot then
+                    removed=M.captureRemoval(row)
+                    break
+                end
+            end
+            assert(removed,"Selected bot is not editable")
+        end
         local ok,result=pcall(adapter.removeBot,adapter,token,function()
             M.prepareSetupChange()
             runtime:retireBot(token,"Bot removed")
         end)
         if not ok then M.finishSetupChange();error(result,0) end
-        entry.botRemoval={token=token,receipt=result,layout=rule and rule.layout==true}
+        entry.botRemoval={token=token,receipt=result,layout=rule and rule.layout==true,removed=removed}
         entry.lastCreatedBot=nil
         entry.botSetupStatus="Removing bot"
         entry.botSpawnGeneration=(entry.botSpawnGeneration or 0)+1
@@ -3255,6 +3273,13 @@ function M.progressBotTransition()
             if entry.selectedBotRule==token then entry.selectedBotRule=nil end
             entry.botRemoval=nil;entry.botSetupStatus="Bot removed"
             entry.botSpawnGeneration=(entry.botSpawnGeneration or 0)+1
+            if removal.removed then
+                local history=entry.removedBots or {}
+                entry.removedBots=history
+                history[#history+1]=removal.removed
+                if #history>6 then table.remove(history,1) end
+                if savedSetup.runtime then savedSetup.runtime:participantRemoved(token,removal.removed.name) end
+            end
             if parity then parity.requestRefresh()end
             M.finishSetupChange()
             if not removal.layout and practiceUI and practiceUI.feedback then practiceUI.feedback("remove",state.revision) end
@@ -3328,7 +3353,17 @@ function M.progressBotSpawn(adapter)
                 or "Bot assets could not be prepared. Try again."
             entry.botSpawnGeneration=(entry.botSpawnGeneration or 0)+1
         end
-        if not entry.botSpawn then M.finishSetupChange() end
+        if not entry.botSpawn then
+            M.finishSetupChange()
+            local restore=spawn.duplicate and spawn.duplicate.restore
+            if restore and entry.lastCreatedBot then
+                local finished,why=pcall(M.finishBotRestoration,restore,entry.lastCreatedBot,ok)
+                if not finished then
+                    log("SETUP bot restoration stopped: "..tostring(why))
+                    entry.botSetupStatus="Bot setup failed. Check the roster before adding another bot."
+                end
+            end
+        end
     end
 end
 function M.progressBotSelection(adapter)
@@ -3795,6 +3830,74 @@ function M.chooseBotAwakening(token,id,equipped,revision)
     end
     return true
 end
+-- The checkpoint owns the original pose and loadout. Sequence data already
+-- lives in checkpointRules, separate from the native spawn description.
+function M.captureBot(row)
+    local adapter=M.currentControls()
+    local _,_,_,_,_,_,pawn=adapter:resolveTarget(row.token)
+    local point,yaw=botPose(pawn)
+    return {characterId=row.characterId,team=row.team,level=row.level,point=point,yaw=yaw,
+        name=entry.botNames and entry.botNames[row.token],awakenings=adapter:botAwakeningIds(row.token)}
+end
+function M.captureRemoval(row)
+    local item=M.captureBot(row)
+    item.settings=botRecipe(row.token)
+    assert(require("practice_presets").validateBot(item),"Cannot undo this bot removal")
+    return {token=row.token,name=item.name or row.characterName or row.name or "Bot",row=item}
+end
+function M.removalUndo(revision)
+    if not entry or entry.role~="host" or revision~=state.revision or entry.stage~="active"
+        or assignedTravel or entry.mapSelection or entry.configurationFailed then return end
+    local history=entry.removedBots
+    local removed=history and history[#history]
+    if removed then
+        return {token=removed.token,name=removed.name,enabled=not entry.botSpawn and not entry.botRemoval
+            and not entry.botSelection and not entry.characterSelection and not entry.visualPending}
+    end
+end
+function M.undoRemoval(revision,token)
+    local undo=M.removalUndo(revision)
+    assert(undo and undo.enabled and undo.token==token,"Bot removal is no longer available")
+    local removed=entry.removedBots[#entry.removedBots]
+    M.spawnLayoutBot(removed.row,revision,{revision=revision,token=token})
+    return true
+end
+-- Native spawning needs live world ticks. Chain one receipt at a time,
+-- with the same world, host, queue, pause and capacity checks as Load.
+function M.restoreRemovedBots(plan,revision,index)
+    local item=plan[index]
+    if not item then return M.scenarioAction("resumeBotRetry",revision,plan) end
+    if index==1 then
+        local rows={}
+        for i,bot in ipairs(plan)do rows[i]=bot.row end
+        M.validateBotLayout(rows,revision)
+    end
+    M.spawnLayoutBot(item.row,revision,{revision=revision,token=item.token,plan=plan,index=index})
+    return true
+end
+function M.finishBotRestoration(restore,token,placed)
+    checkUIRevision(restore.revision)
+    -- Once a new pawn exists, another click must never duplicate it, even
+    -- when placement failed. Leave that pawn available for manual correction.
+    local history=entry.removedBots or {}
+    for i,item in ipairs(history)do
+        if item.token==restore.token then table.remove(history,i);break end
+    end
+    local saved=entry.savedLayout and entry.savedLayout.bots
+    if saved and saved[restore.token] then
+        saved[token],saved[restore.token]=saved[restore.token],nil
+    end
+    local scenario=M.ensureScenario()
+    local ok,rebound=pcall(scenario.participantRecreated,scenario,restore.token,token,restore.plan)
+    if restore.plan then
+        assert(ok and rebound==true,ok and "Retry participant changed" or rebound)
+        if placed then M.restoreRemovedBots(restore.plan,restore.revision,restore.index+1)end
+    elseif not ok then
+        -- Undo also works for a striker edited since Start. Its new loadout
+        -- may legitimately be incompatible with the last run.
+        log("SETUP removed bot restored with changed configuration: "..tostring(rebound))
+    end
+end
 local function captureLayoutRows(adapter,roster,bots,assignments)
     local result={}
     for _,row in ipairs(roster) do
@@ -3845,6 +3948,7 @@ function M.layoutPosition(token,point)
     if row then row.moved=math.abs(row.x-point.x)>1 or math.abs(row.y-point.y)>1 end
 end
 function M.layoutCheckpoint(restoring)
+    if entry then entry.removedBots=nil end
     if not entry or not entry.savedLayout then return end
     for _,row in pairs(entry.savedLayout.bots)do
         if restoring then
@@ -3881,7 +3985,9 @@ function M.layoutChanged(map,core,roster)
 end
 function M.beginBotLayout(revision)
     botLayoutContext(revision)
-    return M.ensureScenario():beginBotLayout()
+    local result=M.ensureScenario():beginBotLayout()
+    entry.removedBots=nil
+    return result
 end
 function M.captureBotLayout(revision)
     -- Bind tokens in the same pass as the captured file. Roster ordering
@@ -3929,7 +4035,7 @@ function M.removeLayoutBot(token,revision)
     botLayoutContext(revision)
     return M.botRuleAction(8,token,{layout=true},revision)
 end
-function M.spawnLayoutBot(row,revision)
+function M.spawnLayoutBot(row,revision,restore)
     local adapter,roster=botLayoutContext(revision)
     local _,_,_,_,_,_,pawn=adapter:resolveTarget("self")
     local point=checkedLayoutPlacement(row,pawn)
@@ -3942,7 +4048,7 @@ function M.spawnLayoutBot(row,revision)
         settings={};for k,v in pairs(row.settings) do settings[k]=k=="steps" and copyBotSteps(v) or v end
     end
     return M.spawnBot(row.characterId,row.team,point,revision,
-        {layout=true,name=row.name,level=row.level,yaw=row.yaw,settings=settings,
+        {layout=true,restore=restore,name=row.name,level=row.level,yaw=row.yaw,settings=settings,
             awakenings=row.awakenings and {table.unpack(row.awakenings)}})
 end
 function M.applyLayoutBot(token,row,revision)
@@ -4148,7 +4254,7 @@ local function mapPlayerControllers(world)
     end
     return result
 end
-function M.chooseMap(id, revision)
+function M.chooseMap(id, revision, preview)
     M.requireSetupReleased()
     checkUIRevision(revision)
     local world, pc, gm, gs, ps, pawn = configurationContext()
@@ -4175,6 +4281,14 @@ function M.chooseMap(id, revision)
         team=ps.AssignedTeam, awakenings=equippedAwakeningPaths(ps),
         hadCore=valid(gs.CurrentRock) or valid(gm.CurrentRock), overtime=gs.CurrentMatchIntensity==1, bots=bots, deadline=os.time()+90,
         players=snapshotMapPlayers(world,gs),members=#party.members}
+    if preview then
+        assert(M.setupHeld() and not M.queueChanging() and not assignedTravel and not entry.menuExitRequested
+            and not entry.nativeJoinObserved,"Practice changed during map selection")
+        -- Carry a preview through this host's exact travel only. No live actors,
+        -- roster, edit confirmation or instruction to apply a lineup survives.
+        selected.libraryPreview={revision=revision,party=party.key,map=id,deadline=selected.deadline,
+            slot=preview.slot,bytes=preview.bytes,creator=preview.creator,query=preview.query,page=preview.page}
+    end
     assert(selected.team == 1 or selected.team == 2, "Native team unavailable")
     if #party.members>1 then assert(network,"Party map changes require the multiplayer control helper") end
     -- A validation failure must leave the player's paused arrangement intact.
@@ -4186,6 +4300,7 @@ function M.chooseMap(id, revision)
         selected.travelSerial=serial
     end
     -- Install the lock before changing anything. UI close cannot cancel travel.
+    entry.libraryPreview=nil
     entry.mapSelection, entry.stage, entry.deadline = selected, "map_cover", selected.deadline
     -- Old participant tokens cannot identify any destination player. The
     -- captured rows own independent scalar copies of accepted edits.
@@ -4205,6 +4320,16 @@ function M.chooseMap(id, revision)
     assert(writeContext(), "Map preparation transport lease could not be renewed")
     log("LOADING map cover requested destination=" .. selected.level)
     return {}
+end
+function M.takeLibraryPreview(ctx)
+    if not entry or entry.stage~="active" or entry.visualPending or not entry.libraryPreview then return end
+    local preview=entry.libraryPreview
+    entry.libraryPreview=nil
+    if assignedTravel or entry.menuExitRequested or entry.nativeJoinObserved or entry.role~="host"
+        or not party or party.key~=preview.party or preview.revision~=state.revision or ctx.revision~=state.revision
+        or os.time()>=preview.deadline or ctx.mapId~=preview.map or ctx.world:GetAddress()~=entry.world
+        or ctx.pc:GetAddress()~=entry.pc or not M.setupHeld() then return end
+    return preview
 end
 local function issueFullMapTravel(selected)
     local world, pc, gm, gs = admitted()
@@ -5717,7 +5842,8 @@ function M.init(ui)
     if practiceUI then
         practiceUI.init({context=M.uiContext, chooseCharacter=M.chooseCharacter,
             trialKeys=hotkeys and hotkeys.trialKeys,
-            chooseAwakening=M.chooseAwakening, chooseMap=M.chooseMap, log=log,
+            playAccess=hotkeys and hotkeys.playAccess,
+            chooseAwakening=M.chooseAwakening, chooseMap=M.chooseMap, takeLibraryPreview=M.takeLibraryPreview, log=log,
             botAwakenings=M.botAwakenings,chooseBotAwakening=M.chooseBotAwakening,
             queue=queue and {catalog=queue.catalog,snapshot=queue.snapshot,request=M.queueRequest,
                 cancel=M.queueCancel,setRole=queue.setRole} or nil,
@@ -5726,6 +5852,7 @@ function M.init(ui)
             scenePlacementContext=M.scenePlacementContext,placeScene=M.placeScene,
             setupAction=M.setupAction,swapTeam=M.swapTeam,chooseBotCharacter=M.chooseBotCharacter,
             prepareBotSpawn=M.prepareBotSpawn,spawnBot=M.spawnBot,cancelBotSpawn=M.cancelBotSpawn,
+            removalUndo=M.removalUndo,undoRemoval=M.undoRemoval,
             beginBotLayout=M.beginBotLayout,captureBotLayout=M.captureBotLayout,validateBotLayout=M.validateBotLayout,
             rememberLayout=M.rememberLayout,forgetLayout=M.forgetLayout,layoutChanged=M.layoutChanged,
             removeLayoutBot=M.removeLayoutBot,spawnLayoutBot=M.spawnLayoutBot,applyLayoutBot=M.applyLayoutBot,finishBotLayout=M.finishBotLayout,

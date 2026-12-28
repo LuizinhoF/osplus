@@ -68,6 +68,34 @@ UEdGraphPin* OverlaySetCombo(Graph& G,UEdGraphPin* E,const TCHAR* WidgetName,UEd
 { auto* C=G.Call(UComboBoxString::StaticClass(),TEXT("SetSelectedIndex"),G.Get(WidgetName));G.Link(Value,G.Pin(C,TEXT("Index")));return G.Chain(E,C); }
 UEdGraphPin* OverlayPage(Graph& G)
 {return G.Binary(TEXT("BooleanOR"),G.IsKind(G.Get(TEXT("ActiveKind")),3),G.IsKind(G.Get(TEXT("ActiveKind")),6));}
+namespace PracticeNav
+{
+struct FSetupTab
+{
+    const TCHAR* Key;
+    uint8 Kind;
+    int32 Intent;
+    int32 Mark;
+    const TCHAR* En;
+    const TCHAR* Pt;
+};
+const FSetupTab Tabs[]={
+    {TEXT("StudioTabArena"),3,41,12,TEXT("Arena"),TEXT("Arena")},
+    {TEXT("StudioTabBots"),6,42,1,TEXT("Bots"),TEXT("Bots")},
+    {TEXT("StudioTabDrills"),7,43,8,TEXT("Drills"),TEXT("Exercícios")},
+    {TEXT("StudioTabSaved"),8,44,-1,TEXT("Saved"),TEXT("Salvos")}
+};
+// Saved details, name entry and confirmations have their own Back route.
+// Do not let a delayed tab click abandon a draft or a picker operation.
+UEdGraphPin* HasTabs(Graph& G)
+{
+    auto* Kind=G.Get(TEXT("ActiveKind"));
+    auto* Library=G.Binary(TEXT("BooleanAND"),G.IsKind(Kind,8),G.Get(TEXT("OverlayBrowsing")));
+    auto* Page=G.Binary(TEXT("BooleanOR"),OverlayPage(G),G.Binary(TEXT("BooleanOR"),G.IsKind(Kind,7),Library));
+    auto* Host=G.Binary(TEXT("BooleanAND"),G.Get(TEXT("OverlayHost")),G.Get(TEXT("IsOpen")));
+    return G.Binary(TEXT("BooleanAND"),Page,Host);
+}
+}
 UK2Node_SetFieldsInStruct* OverlayFields(Graph& G,UScriptStruct* Struct,std::initializer_list<const TCHAR*> Members)
 {
     FGraphNodeCreator<UK2Node_SetFieldsInStruct> NC(*G.G);auto* N=NC.CreateNode();N->StructType=Struct;NC.Finalize();
@@ -260,7 +288,9 @@ bool SequenceRow(UWidgetBlueprint* P,UWidgetBlueprint* R,FString& Errors)
         auto* JoinFont=GetDefault<UEdGraphSchema_K2>()->SpawnVariableSetNode(FVector2D(G.X,0),G.G,TEXT("BodyFont"),R->SkeletonGeneratedClass);
         G.Link(GripState->GetThenPin(),JoinFont->GetExecPin());G.Link(HideGrip->GetThenPin(),JoinFont->GetExecPin());
         G.Link(G.In(TEXT("FontObject")),G.Pin(JoinFont,TEXT("BodyFont")));
-        E=JoinFont->GetThenPin();auto* B=G.Branch(E,G.Valid(G.In(TEXT("FontObject"))));auto* FontE=B->GetThenPin();for(const TCHAR* N:{TEXT("SequenceRowNumber"),TEXT("SequenceRowTitle"),TEXT("SequenceRowDetail"),TEXT("SequenceRowMark")})FontE=SetFont(G,FontE,N);
+        E=JoinFont->GetThenPin();auto* B=G.Branch(E,G.Valid(G.In(TEXT("FontObject"))));auto* FontE=B->GetThenPin();
+        for(const TCHAR* N:{TEXT("SequenceRowNumber"),TEXT("SequenceRowTitle"),TEXT("SequenceRowDetail"),
+            TEXT("SequenceRowMark"),TEXT("StepWaitMinusLabel"),TEXT("StepWaitPlusLabel")})FontE=SetFont(G,FontE,N);
         auto* Refresh=G.Own(TEXT("OSPlus_RefreshSequenceRow"));G.Link(FontE,Refresh->GetExecPin());G.Link(B->GetElsePin(),Refresh->GetExecPin());G.End(Refresh->GetThenPin());if(!Check(G,Errors))return false;
     }
     {
@@ -317,6 +347,13 @@ bool OverlayFunctions(UWidgetBlueprint* P,UWidgetBlueprint* R,UWidgetBlueprint* 
         }
         auto* Answer=G.Binary(TEXT("BooleanOR"),Equal(G,Action,29),Equal(G,Action,30));
         Allowed=G.Binary(TEXT("BooleanOR"),Allowed,G.Binary(TEXT("BooleanAND"),Answer,G.Binary(TEXT("BooleanAND"),Host,Confirm)));
+        auto* CanSwitch=G.Binary(TEXT("BooleanAND"),PracticeNav::HasTabs(G),G.Unary(TEXT("Not_PreBool"),Confirm));
+        for(const auto& Tab:PracticeNav::Tabs)
+        {
+            auto* Different=G.Unary(TEXT("Not_PreBool"),G.IsKind(G.Get(TEXT("ActiveKind")),Tab.Kind));
+            auto* Requested=G.Binary(TEXT("BooleanAND"),Different,Equal(G,Action,Tab.Intent));
+            Allowed=G.Binary(TEXT("BooleanOR"),Allowed,G.Binary(TEXT("BooleanAND"),CanSwitch,Requested));
+        }
         // Inspecting Friends and filling local resources are available to guests.
         for(int32 I:{10,11,12,13,14,15})Allowed=G.Binary(TEXT("BooleanOR"),Allowed,G.Binary(TEXT("BooleanAND"),Equal(G,Action,I),Host));
         auto* Files=G.Binary(TEXT("BooleanAND"),Host,G.Binary(TEXT("BooleanAND"),G.Get(TEXT("IsOpen")),G.IsKind(G.Get(TEXT("ActiveKind")),8)));
@@ -503,6 +540,13 @@ bool OverlayBindings(UWidgetBlueprint* P,FString& Errors)
         Nav.Link(AsByte->GetReturnValuePin(),Destination);
         if(!Check(Nav,Errors))return false;
     }
+    for(const auto& Tab:PracticeNav::Tabs)
+    {
+        auto* Click=Bound(G,Tab.Key,TEXT("OnClicked"));
+        auto* Request=G.Own(TEXT("OSPlus_OverlayRequest"));
+        G.Lit(Request,TEXT("Action"),*FString::FromInt(Tab.Intent));
+        G.Chain(G.Pin(Click,UEdGraphSchema_K2::PN_Then),Request);
+    }
     const TPair<const TCHAR*,int32> HUD[]={
         {TEXT("OverlayEdit"),1},{TEXT("OverlayStart"),2},{TEXT("OverlayRetry"),3},
         {TEXT("OverlayFriends"),5},{TEXT("OverlayCooldowns"),6},{TEXT("OverlayEnergy"),7},{TEXT("OverlayCore"),8},
@@ -605,6 +649,7 @@ namespace PracticeBotUI {
 #include "OSPlusPracticeUICards.inl"
 #include "OSPlusPracticeUILaunch.inl"
 #include "OSPlusPracticeUIInput.inl"
+#include "OSPlusPracticeUIPlayHint.inl"
 }
 
 FString UOSPlusPracticeBotUIAuthoringLibrary::AddPracticeOverlayUI()
@@ -619,9 +664,12 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::AddPracticeOverlayUI()
     PracticeNav::Tree(P);
     PresetCards::Tree(P);
     TrialLaunch::Tree(P);
+    Behavior::FinalizeInspector(P);
+    PracticeNav::FinalizeShell(P);
+    PlayHint::Tree(P);
     for(const TCHAR* N:{TEXT("MarkerPoint"),TEXT("MarkerFrom")})EnsureState(C,N,Type(UEdGraphSchema_K2::PC_Struct,TBaseStructure<FVector>::Get()));EnsureState(C,TEXT("MarkerKind"),Int());EnsureState(C,TEXT("MarkerStepIndex"),Int());
     auto* Tile=LoadObject<UWidgetBlueprint>(nullptr,TEXT("/Game/Mods/OSPlusPracticeUI/WBP_PracticeTile.WBP_PracticeTile"));
-    if(!Tile||!Compile(P,Errors)||!PracticeDockTiles(P,Tile,Errors)||!SequenceRow(P,R,Errors)||!InspectorRow(R,Errors)||!SequenceDrag::Build(P,R,Errors)||!OverlayChoiceItem(C,Errors)||!Compile(C,Errors)||!OverlayFunctions(P,R,C,Errors)||!OverlayBindings(P,Errors)||!InspectorFunctions(P,R,C,Errors)||!InspectorBindings(P,C,Errors)||!PracticeDockGraphs(P,Errors)||!Training::Graphs(P,Errors)||!Access::Graphs(P,Tile,Errors)||!Behavior::Graphs(P,Errors)||!PracticeNav::Graphs(P,Errors)||!PresetCards::Graphs(P,Errors)||!TrialLaunch::Graphs(P,Errors)||!Compile(P,Errors))return TEXT("ERROR overlay graphs: ")+Errors;
+    if(!Tile||!Compile(P,Errors)||!PracticeDockTiles(P,Tile,Errors)||!SequenceRow(P,R,Errors)||!InspectorRow(R,Errors)||!SequenceDrag::Build(P,R,Errors)||!OverlayChoiceItem(C,Errors)||!Compile(C,Errors)||!OverlayFunctions(P,R,C,Errors)||!OverlayBindings(P,Errors)||!InspectorFunctions(P,R,C,Errors)||!InspectorBindings(P,C,Errors)||!PracticeDockGraphs(P,Errors)||!Training::Graphs(P,Errors)||!Access::Graphs(P,Tile,Errors)||!Behavior::Graphs(P,Errors)||!PracticeNav::Graphs(P,Errors)||!PresetCards::Graphs(P,Errors)||!TrialLaunch::Graphs(P,Errors)||!PlayHint::Graphs(P,Errors)||!Compile(P,Errors))return TEXT("ERROR overlay graphs: ")+Errors;
     if(!PracticeInput::Build(P,Tile,Errors))return TEXT("ERROR Practice input: ")+Errors;
     if(!PracticeFeedback::Build(Tile,Errors)||!PracticeFeedback::Build(R,Errors)||!PracticeFeedback::Build(P,Errors))return TEXT("ERROR Practice feedback: ")+Errors;
     const FString Tested=TestPracticeOverlayUI();if(!Tested.StartsWith(TEXT("PASS")))return Tested;
@@ -639,6 +687,7 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::TestPracticeOverlayUI()
     auto Check=[&](bool Value,const TCHAR* Message){if(Value)++Passed;else Errors+=FString(Message)+TEXT("; ");};
     PracticeInput::Verify(P,FeedbackTile,Check);
     auto* W=NewObject<UUserWidget>(GetTransientPackage(),P->GeneratedClass);if(!W||!W->Initialize())return TEXT("ERROR overlay fixture initialization");
+    PlayHint::Verify(W,Check);
     auto B=[&](const TCHAR* N,bool V){auto* F=FindFProperty<FBoolProperty>(P->GeneratedClass,N);if(F)F->SetPropertyValue_InContainer(W,V);else Errors+=FString(TEXT("missing bool "))+N;};
     auto I=[&](const TCHAR* N,int32 V){auto* F=FindFProperty<FIntProperty>(P->GeneratedClass,N);if(F)F->SetPropertyValue_InContainer(W,V);else Errors+=FString(TEXT("missing int "))+N;};
     auto Get=[&](const TCHAR* N){auto* F=FindFProperty<FIntProperty>(P->GeneratedClass,N);return F?F->GetPropertyValue_InContainer(W):-1;};
@@ -692,12 +741,32 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::TestPracticeOverlayUI()
     auto* Width=Cast<USizeBox>(W->WidgetTree->FindWidget(TEXT("PopoverSize")));Check(Width&&Width->GetWidthOverride()==660&&!Visible(TEXT("StudioBoard"))&&!Visible(TEXT("OverlayRosterSize"))&&Visible(TEXT("BotRulesPanel"))&&!Visible(TEXT("DesktopNavigation")),TEXT("bot inspector is compact with no permanent roster or general tabs"));
     {
         auto* Page=FindFProperty<FByteProperty>(P->GeneratedClass,TEXT("ActiveKind"));
+        Click(TEXT("StudioTabArena"));
+        Check(!Visible(TEXT("StudioTabs"))&&!Get(TEXT("OverlayPendingAction")),TEXT("guests cannot select a setup tab"));
         Page->SetPropertyValue_InContainer(W,7);
         B(TEXT("CanChooseCharacter"),true); B(TEXT("OverlayHost"),true); B(TEXT("OverlayCanEdit"),true);
         Call(TEXT("OSPlus_RefreshOverlay"));
         Check(Visible(TEXT("OverlayLibrary"))&&!Visible(TEXT("PickerBody"))&&!Visible(TEXT("DesktopNavigation"))&&
             !Visible(TEXT("OverlayWorkspaceSize")),TEXT("drill library is the only page and never pauses through a native tab"));
+        for(const auto& Tab:PracticeNav::Tabs)
+        {
+            const uint8 Source=Tab.Kind==7?3:7;
+            Page->SetPropertyValue_InContainer(W,Source);
+            Call(TEXT("OSPlus_RefreshOverlay"));
+            Check(Visible(TEXT("StudioTabs"))&&Enabled(TEXT("StudioTabs")),TEXT("host can switch setup tabs"));
+            Click(Tab.Key);Click(TEXT("StudioTabBots"));
+            Check(Get(TEXT("OverlayPendingAction"))==Tab.Intent&&Get(TEXT("OverlayPendingRevision"))==37&&
+                Page->GetPropertyValue_InContainer(W)==Source,TEXT("a tab publishes one session intent and waits for the host"));
+            Call(TEXT("OSPlus_ClearOverlayIntent"));
+            Page->SetPropertyValue_InContainer(W,Tab.Kind);
+            B(TEXT("OverlayBrowsing"),Tab.Kind==8);
+            Call(TEXT("OSPlus_RefreshOverlay"));Click(Tab.Key);
+            Check(Visible(TEXT("StudioTabs"))&&!Get(TEXT("OverlayPendingAction")),TEXT("reselecting a tab preserves its draft"));
+        }
         Page->SetPropertyValue_InContainer(W,8);
+        B(TEXT("OverlayBrowsing"),false);
+        Call(TEXT("OSPlus_RefreshOverlay"));Click(TEXT("StudioTabArena"));
+        Check(!Visible(TEXT("StudioTabs"))&&!Get(TEXT("OverlayPendingAction")),TEXT("preset details retain their own navigation"));
         for(auto& Tool:Access::Tools)
         {
             if(Tool.Code==19)continue; // Requires a real code in the detail fixture.
@@ -822,6 +891,8 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::TestPracticeOverlayUI()
             Call(TEXT("OSPlus_ClearSetupIntent"));
             B(TEXT("StudioRetryConfirm"),true);Call(TEXT("OSPlus_RefreshOverlay"));Click(SaveId);
             Check(!Enabled(SaveId)&&Get(TEXT("SetupPendingAction"))==0,TEXT("Save cannot bypass discard confirmation"));
+            Click(TEXT("StudioTabSaved"));
+            Check(!Enabled(TEXT("StudioTabs"))&&!Get(TEXT("OverlayPendingAction")),TEXT("tab changes cannot bypass discard confirmation"));
             B(TEXT("StudioRetryConfirm"),false);
             Page->SetPropertyValue_InContainer(W,6);
             Call(TEXT("OSPlus_RefreshOverlay"));Click(SaveId);
@@ -893,8 +964,8 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::TestPracticeOverlayUI()
         }
         FindFProperty<FStrProperty>(P->GeneratedClass,TEXT("StudioToken"))->SetPropertyValue_InContainer(W,TEXT("bot1"));
         Page->SetPropertyValue_InContainer(W,6);Call(TEXT("OSPlus_RefreshOverlay"));
-        Check(Width->GetWidthOverride()==794&&Visible(TEXT("StudioBoard"))&&!Visible(TEXT("OverlayLibrary")),
-            TEXT("bot details and sequence share the pitch side by side"));
+        Check(Width->GetWidthOverride()==660&&Visible(TEXT("StudioBoard"))&&!Visible(TEXT("OverlayLibrary")),
+            TEXT("bot details and sequence use the shared setup width"));
         FindFProperty<FStrProperty>(P->GeneratedClass,TEXT("StudioToken"))->SetPropertyValue_InContainer(W,TEXT(""));
         B(TEXT("OverlayHost"),false); B(TEXT("OverlayCanEdit"),false); Call(TEXT("OSPlus_RefreshOverlay"));
     }
@@ -1177,7 +1248,13 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::TestPracticeOverlayUI()
     Invoke(TEXT("OSPlus_BeginSequence"),[&](UFunction* Fn,void* Params){SetString(Fn,Params,TEXT("Token"),TEXT("fixture_bot"));SetString(Fn,Params,TEXT("Name"),TEXT("Training bot"));SetString(Fn,Params,TEXT("Status"),TEXT("Ready"));SetBool(Fn,Params,TEXT("CanEdit"),true);SetInt(Fn,Params,TEXT("Count"),3);SetInt(Fn,Params,TEXT("SelectedIndex"),1);SetInt(Fn,Params,TEXT("Generation"),1);});
     for(int32 Index=1;Index<=3;++Index){UE_LOG(LogTemp,Display,TEXT("OSPlus overlay Slate fixture: add row %d"),Index);Invoke(TEXT("OSPlus_AddSequenceStep"),[&](UFunction* Fn,void* Params){SetInt(Fn,Params,TEXT("Index"),Index);SetString(Fn,Params,TEXT("Label"),Index==2?TEXT("Wait 400 ms"):TEXT("Strike"));SetString(Fn,Params,TEXT("Detail"),TEXT("Toward Core"));SetBool(Fn,Params,TEXT("Selected"),Index==1);});}
     auto* LiveRows=CastChecked<UVerticalBox>(Live->WidgetTree->FindWidget(TEXT("SequenceRows")));Check(LiveRows->GetChildrenCount()==3,TEXT("real sequence row widgets are constructed"));
-    for(int32 Index=0;Index<LiveRows->GetChildrenCount();++Index){auto* Row=CastChecked<UUserWidget>(LiveRows->GetChildAt(Index));Row->TakeWidget();auto* Title=CastChecked<UTextBlock>(Row->WidgetTree->FindWidget(TEXT("SequenceRowTitle")));Check(Title->GetFont().FontObject==NativeFont,TEXT("constructed sequence row receives native font"));}
+    for(int32 Index=0;Index<LiveRows->GetChildrenCount();++Index)
+    {
+        auto* Row=CastChecked<UUserWidget>(LiveRows->GetChildAt(Index));Row->TakeWidget();
+        for(const TCHAR* Name:{TEXT("SequenceRowTitle"),TEXT("StepWaitMinusLabel"),TEXT("StepWaitPlusLabel")})
+            Check(CastChecked<UTextBlock>(Row->WidgetTree->FindWidget(Name))->GetFont().FontObject==NativeFont,
+                TEXT("sequence row and wait adjustments receive native font"));
+    }
     UE_LOG(LogTemp,Display,TEXT("OSPlus overlay Slate fixture: publish editor"));Invoke(TEXT("OSPlus_SetSequenceEditor"),[&](UFunction* Fn,void* Params){SetInt(Fn,Params,TEXT("Index"),1);SetInt(Fn,Params,TEXT("Kind"),1);SetInt(Fn,Params,TEXT("ActionSlot"),0);SetInt(Fn,Params,TEXT("Target"),1);SetInt(Fn,Params,TEXT("DurationMs"),400);SetBool(Fn,Params,TEXT("CanEdit"),true);SetBool(Fn,Params,TEXT("CanUndo"),true);});
     auto* SelectedRow=CastChecked<UUserWidget>(LiveRows->GetChildAt(0));auto* SelectedButton=CastChecked<UButton>(SelectedRow->WidgetTree->FindWidget(TEXT("SequenceRowButton")));const auto SelectedColor=CastChecked<UTextBlock>(SelectedRow->WidgetTree->FindWidget(TEXT("SequenceRowTitle")))->GetColorAndOpacity().GetSpecifiedColor();Check(SelectedButton->WidgetStyle.Normal.OutlineSettings.Width>=2&&SelectedColor.G>.9f&&SelectedColor.R<.5f,TEXT("selected row has a strong cyan outline and matching title"));
     auto* LiveKindProperty=FindFProperty<FObjectProperty>(P->GeneratedClass,TEXT("SequenceKindInput"));auto* LiveKind=LiveKindProperty?Cast<UComboBoxString>(LiveKindProperty->GetObjectPropertyValue_InContainer(Live)):nullptr;if(!LiveKind){Errors+=TEXT("inline editor generated widget property missing; ");return TEXT("ERROR: ")+Errors;}LiveKind->SetSelectedIndex(1);LiveKind->SetSelectedIndex(0);Check(LiveRows->GetChildrenCount()==3,TEXT("live combo callbacks preserve sequence rows"));
@@ -1389,6 +1466,51 @@ FString UOSPlusPracticeBotUIAuthoringLibrary::TestPracticeOverlayUI()
                 TEXT("cancel restores the expanded action without replacing the live editor"));
             Fold(0);
         }
+        // Exercise the actual card and roster header delegates. A pending
+        // removal cannot be overwritten by a second click after reselection.
+        auto* DropButton=CastChecked<UButton>(Live->WidgetTree->FindWidget(*RowName(TEXT("StudioDropBot"),4)));
+        auto* UndoButton=CastChecked<UButton>(Live->WidgetTree->FindWidget(TEXT("StudioUndoRemoval")));
+        auto* LineupCaption=Live->WidgetTree->FindWidget(TEXT("StudioLineupCaption"));
+        auto* PendingToken=FindFProperty<FStrProperty>(P->GeneratedClass,TEXT("BotPendingToken"));
+        auto PublishUndo=[&](const TCHAR* Token,bool Allowed){
+            Invoke(TEXT("OSPlus_SetStudioUndoRemoval"),[&](UFunction* Fn,void* Params){
+                SetString(Fn,Params,TEXT("Token"),Token);SetString(Fn,Params,TEXT("Name"),TEXT("Kai"));
+                SetBool(Fn,Params,TEXT("Enabled"),Allowed);
+            });
+        };
+        StudioBool(TEXT("BotCanRemove"),true);
+        DropButton->OnClicked.Broadcast();
+        Check(StudioInt(TEXT("BotPendingAction"))==0,TEXT("X rejects a stale roster selection"));
+        FindFProperty<FStrProperty>(P->GeneratedClass,TEXT("BotToken"))->SetPropertyValue_InContainer(Live,TEXT("fixture_bot_4"));
+        DropButton->OnClicked.Broadcast();
+        Check(StudioInt(TEXT("BotPendingAction"))==8&&PendingToken->GetPropertyValue_InContainer(Live)==TEXT("fixture_bot_4"),
+            TEXT("X directly requests removal of the selected bot"));
+        PublishUndo(TEXT("older"),true);
+        UndoButton->OnClicked.Broadcast();DropButton->OnClicked.Broadcast();
+        Check(StudioInt(TEXT("BotPendingAction"))==8&&PendingToken->GetPropertyValue_InContainer(Live)==TEXT("fixture_bot_4"),
+            TEXT("rapid clicks leave the first removal intact"));
+        ClearBot();
+        PublishUndo(TEXT("removed_4"),true);
+        UndoButton->OnClicked.Broadcast();
+        Check(StudioInt(TEXT("BotPendingAction"))==14&&PendingToken->GetPropertyValue_InContainer(Live)==TEXT("removed_4")&&Pending()==0,
+            TEXT("roster Undo uses the removed token independently of the selected bot and step"));
+        ClearBot();
+        Invoke(TEXT("OSPlus_BeginStudioRoster"),[](UFunction*,void*){});
+        StudioBool(TEXT("BotAllowed"),false);StudioBool(TEXT("StudioCanEdit"),false);
+        StudioBool(TEXT("OverlayPortuguese"),true);
+        PublishUndo(TEXT("removed_4"),false);UndoButton->OnClicked.Broadcast();
+        Check(StudioInt(TEXT("BotPendingAction"))==0&&!UndoButton->GetIsEnabled(),TEXT("busy roster Undo is disabled"));
+        PublishUndo(TEXT("removed_4"),true);
+        Check(UndoButton->GetVisibility()==ESlateVisibility::Visible&&UndoButton->GetIsEnabled()&&
+            LineupCaption->GetVisibility()==ESlateVisibility::Collapsed&&
+            CastChecked<UTextBlock>(Live->WidgetTree->FindWidget(TEXT("StudioUndoRemovalLabel")))->GetText().ToString()==TEXT("Desfazer remoção")&&
+            UndoButton->GetToolTipText().ToString()==TEXT("Restaurar Kai"),TEXT("empty roster retains a localized named Undo"));
+        UndoButton->OnClicked.Broadcast();
+        Check(StudioInt(TEXT("BotPendingAction"))==14&&PendingToken->GetPropertyValue_InContainer(Live)==TEXT("removed_4")&&
+            StudioInt(TEXT("BotPendingRevision"))==StudioInt(TEXT("SessionRevision")),TEXT("last bot can be restored without a selection"));
+        ClearBot();PublishUndo(TEXT(""),false);UndoButton->OnClicked.Broadcast();
+        Check(StudioInt(TEXT("BotPendingAction"))==0&&UndoButton->GetVisibility()==ESlateVisibility::Collapsed&&
+            LineupCaption->GetVisibility()==ESlateVisibility::Visible,TEXT("consumed Undo returns the lineup heading"));
     }
     #include "OSPlusPracticeUIRender.inl"
     UE_LOG(LogTemp,Display,TEXT("OSPlus overlay Slate fixture: complete"));

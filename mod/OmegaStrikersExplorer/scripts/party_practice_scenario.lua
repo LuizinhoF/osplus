@@ -44,7 +44,10 @@ function M.new(d)
     local waiting,stopped,invalid,fault,status=false,false,nil,nil,"Start a setup to retry it"
     -- The field and its accepted instructions always advance together. Each
     -- bot has its own scalar budget, separate from the participants and Core.
-    local checkpoint,checkpointRules,fromStart,pendingRetry
+    local checkpoint,checkpointRules,fromStart,pendingRetry,pendingChanges
+    -- A removed participant stays in the checkpoint. Only a native spawn
+    -- receipt for that particular removal can supply its new identity.
+    local missing,reconstruction={},nil
     -- A discard prompt has not changed the field. A running reset owns the
     -- pause and keeps only detached checkpoint data between game frames.
     local reset,advancing
@@ -126,6 +129,7 @@ function M.new(d)
         return data
     end
     local function commitCheckpoint(scene,recipes,started)
+        missing,reconstruction={},nil
         checkpoint,checkpointRules,fromStart=scene,recipes,started
         pendingRetry,retryUnavailable,invalid,fault=nil,nil,nil,nil
         self.retryCount=0
@@ -148,6 +152,60 @@ function M.new(d)
         for k,v in pairs(a)do if not equal(v,b[k])then return false end end
         for k in pairs(b)do if a[k]==nil then return false end end
         return true
+    end
+    -- A short preview of the affected bots and arena settings. Keep the
+    -- full consent comparison separate, including edits beyond the preview.
+    local function describeChanges(request)
+        local changes={count=0}
+        local function add(kind,token,now,restored)
+            changes.count=changes.count+1
+            if changes.count<=2 then
+                changes[#changes+1]={kind=kind,token=token,now=now,restored=restored}
+            end
+        end
+        local before={}
+        for _,row in ipairs(checkpoint.participants)do
+            if missing[row.token] then add("restoreBot",row.token,nil,missing[row.token]) end
+        end
+        for _,spec in ipairs(checkpointRules)do
+            if not missing[spec.bot_token]then before[spec.bot_token]=spec end
+        end
+        for _,spec in ipairs(request.recipes)do
+            local token=spec.bot_token
+            local old=before[token]
+            before[token]=nil
+            if not equal(spec,old)then
+                local a,b=spec.ui or {},old and old.ui or {}
+                local count=changes.count
+                for _,key in ipairs({"aiReactionMs","reactionMs"})do
+                    if a[key] and b[key] and a[key]~=b[key] then
+                        add("reaction",token,a[key],b[key])
+                        break
+                    end
+                end
+                local steps,prior=spec.steps or {},old and old.steps or {}
+                if #steps==#prior and changes.count==count then
+                    for i,step in ipairs(steps)do
+                        local other=prior[i]
+                        if step.kind=="wait" and other.kind=="wait" and step.seconds~=other.seconds then
+                            add("wait",token,math.floor(step.seconds*1000+.5),math.floor(other.seconds*1000+.5))
+                            break
+                        end
+                    end
+                end
+                if changes.count==count then add("rules",token)end
+            end
+        end
+        for _,spec in ipairs(checkpointRules)do if before[spec.bot_token]then add("rules",spec.bot_token)end end
+        local edits=request.edits
+        for _,row in ipairs(checkpoint.participants)do
+            local token=row.token
+            if edits.levels and edits.levels[token]then add("level",token,edits.levels[token],row.progression)end
+            if edits.positions and edits.positions[token]then add("position",token)end
+        end
+        if edits.launch then add("launch")end
+        if edits.overtime~=nil then add("overtime")end
+        return changes
     end
     local function refusePreflight(reason,refresh)
         -- Read-only refusals leave the editor and its checkpoint intact. Only
@@ -222,17 +280,77 @@ function M.new(d)
         if not ok then failed(why);error(why,0)end
         waiting=true;heldRetry=false;status="Setup paused · Start when ready";notify();return self:snapshot()
     end
+    local function forgetCheckpoint()
+        missing,reconstruction={},nil
+        checkpoint,checkpointRules,retryUnavailable,heldRetry=nil,nil,nil,false
+        pendingRetry,pendingChanges,fromStart,startCaptureFailed=nil,nil,false,false
+        if d.resetSceneEdits then d.resetSceneEdits(nil)end
+        self.retryCount=0
+    end
+    function self:participantRemoved(token,name)
+        if not checkpoint or self.busy or stopped then return end
+        for _,row in ipairs(checkpoint.participants)do
+            if row.token==token and row.bot then
+                missing[token]=name or "Bot"
+                pendingRetry,pendingChanges,reconstruction,heldRetry=nil,nil,nil,false
+                notify()
+                return
+            end
+        end
+    end
+    function self:participantRecreated(oldToken,newToken,plan)
+        if not missing[oldToken]then return false end
+        available(true)
+        -- Undo may follow a failed asset load. It must keep the bot's edits
+        -- and invalidate any remaining approval for that abandoned Retry.
+        if plan then
+            assert(reconstruction and reconstruction.plan==plan,"Practice bot restoration expired")
+        else reconstruction=nil end
+        local saved=checkpoint
+        local replacement=d.rebindBot(scalarCopy(saved),oldToken,newToken)
+        current()
+        assert(saved==checkpoint and missing[oldToken] and replacement.bot and replacement.token==newToken,
+            "Practice lineup changed while restoring a bot")
+        for i,old in ipairs(saved.participants)do
+            if old.token==oldToken then
+                saved.participants[i]=replacement
+                for _,spec in ipairs(checkpointRules)do
+                    if spec.bot_token==oldToken then spec.bot_token=newToken end
+                    if spec.target_token==oldToken then spec.target_token=newToken end
+                    local function retarget(steps)
+                        for _,step in ipairs(steps or {})do
+                            if step.target_token==oldToken then step.target_token=newToken end
+                        end
+                    end
+                    retarget(spec.steps)
+                    retarget(spec.ui and spec.ui.steps)
+                end
+                -- captureRules returns token order. A fresh token can sort
+                -- after a survivor even though neither recipe was edited.
+                table.sort(checkpointRules,function(a,b)return a.bot_token<b.bot_token end)
+                missing[oldToken],pendingRetry,pendingChanges=nil,nil,nil
+                if d.botRebound then d.botRebound(old,replacement,plan~=nil)end
+                notify()
+                return true
+            end
+        end
+        error("Removed bot is no longer in this setup")
+    end
+    local function existingParticipants()
+        local scene=scalarCopy(checkpoint)
+        for i=#scene.participants,1,-1 do
+            if missing[scene.participants[i].token]then table.remove(scene.participants,i) end
+        end
+        return scene
+    end
     function self:beginBotLayout()
         -- A confirmed import replaces the lineup even if every incoming
         -- striker and team matches. Never rewind to the prior formation.
         available(false)
         assert(waiting and d.validateEdit and d.validateEdit()==true,"Pause Setup before editing bots")
         current()
-        checkpoint,checkpointRules,retryUnavailable,heldRetry=nil,nil,nil,false
-        pendingRetry,fromStart,startCaptureFailed=nil,false,false
-        if d.resetSceneEdits then d.resetSceneEdits(nil)end
+        forgetCheckpoint()
         fault,invalid=nil,nil
-        self.retryCount=0
         status="Setup paused · Start when ready";notify()
         return true
     end
@@ -252,7 +370,7 @@ function M.new(d)
             -- Build the helpers and recipes while still paused. Only keep
             -- the generation here. The next pass rechecks the field and
             -- the prepared group before any observer can see a trigger.
-            if job.progress and #job.recipes>0 and d.armRetryRules and not job.prepared then
+            if job.play and job.progress and #job.recipes>0 and d.armRetryRules and not job.prepared then
                 if d.retryPhase then d.retryPhase("prepare")end
                 local accepted,generation=d.restoreRules(job.recipes,false)
                 current()
@@ -264,7 +382,7 @@ function M.new(d)
                 d.prepareLaunch(false,#job.recipes>0)
                 current()
             end
-            if d.retryPhase then d.retryPhase("arm")end
+            if d.retryPhase then d.retryPhase(job.play and "arm"or "prepare")end
             if job.prepared then
                 assert(d.armRetryRules(job.recipes,job.prepared)==true,"Saved bot instructions were rejected")
             else
@@ -312,7 +430,7 @@ function M.new(d)
         if not reset or advancing then return end
         reset=nil;self.retrying=false;self.busy=false;operationEpoch=nil
     end
-    local function retry(runNow,confirm)
+    local function retry(runNow,confirm,continuation)
         admit(true)
         if confirm and not pendingRetry then return false,"retryCancelled"end
         if runNow==nil then runNow=not self.retryHold end
@@ -320,26 +438,52 @@ function M.new(d)
         assert(checkpoint,retryUnavailable or "Start a setup first")
         self.busy=true
         operationEpoch=cancellationEpoch
-        local previous=pendingRetry
-        pendingRetry=nil
+        local previous=continuation or pendingRetry
+        pendingRetry,reconstruction=nil,nil
         local preflight,request=pcall(function()
-            assert(d.validate(scalarCopy(checkpoint),"retry")==true,"Saved setup cannot be restored")
+            local present=existingParticipants()
+            assert(d.validate(present,"retry")==true,"Saved setup cannot be restored")
             current()
             local latest=capturedRules(false)
-            local edits=d.retryEdits and scalarCopy(d.retryEdits(checkpoint))or {}
+            local edits=d.retryEdits and scalarCopy(d.retryEdits(present))or {}
             current()
-            if next(edits)or not equal(latest,checkpointRules)then
-                return {recipes=latest,edits=edits,runNow=runNow}
+            if continuation or next(missing) or next(edits)or not equal(latest,checkpointRules)then
+                return {recipes=latest,edits=edits,runNow=runNow,missing=scalarCopy(missing)}
             end
         end)
         if not preflight then refusePreflight(request,previous~=nil)end
         -- Neither a repeat of the shortcut nor a confirmation left over
         -- from a different set of edits can authorize a destructive reset.
-        if (request and (not confirm or not equal(previous,request)))or (confirm and not request)then
+        if continuation and not equal(previous,request)then
+            refusePreflight("Practice changed while restoring bots. Retry again.",true)
+        end
+        if not continuation and ((request and (not confirm or not equal(previous,request)))or (confirm and not request))then
             self.busy=false;operationEpoch=nil
             pendingRetry=request
+            pendingChanges=nil
+            if request then
+                local ok,changes=pcall(describeChanges,request)
+                if ok and changes.count>0 then pendingChanges=changes end
+            end
             notify()
             return false,request and "confirmRetry"or "retryCancelled"
+        end
+        if next(missing)then
+            -- No native writes until the full edited setup has been confirmed.
+            -- Spawn with no rules. Only the normal validated reset below may
+            -- restore instructions, launch the Core or start the drill.
+            local plan={}
+            for _,row in ipairs(checkpoint.participants)do
+                if missing[row.token]then
+                    if not row.botLayout then refusePreflight("Missing saved bot setup",true)end
+                    plan[#plan+1]={token=row.token,row=scalarCopy(row.botLayout)}
+                end
+            end
+            request.missing={}
+            reconstruction={plan=plan,request=request}
+            self.busy=false;operationEpoch=nil
+            notify()
+            return false,"restoreBots",plan
         end
         local ready,recipes,restoring=pcall(function()
             local specs=copyRecipes(checkpointRules)
@@ -356,12 +500,26 @@ function M.new(d)
             self.busy=false;operationEpoch=nil
             failed(why);error(why,0)
         end
-        local progress=runNow and d.stageRetry and {hasRules=#recipes>0}or nil
+        -- Both modes own the pause through the same readiness checks. Only
+        -- Play may prepare a missing serve and arm the bots during Retry.
+        local progress=d.stageRetry and {play=runNow,hasRules=#recipes>0}or nil
         advanceReset({scene=restoring,recipes=recipes,play=runNow,progress=progress})
         return self:snapshot()
     end
     function self:retry(runNow)return retry(runNow,false)end
     function self:confirmRetry(runNow)return retry(runNow,true)end
+    function self:resumeBotRetry(plan)
+        assert(reconstruction and reconstruction.plan==plan and not next(missing),"Practice bot restoration expired")
+        return retry(reconstruction.request.runNow,false,reconstruction.request)
+    end
+    local function validateStart()
+        if d.validateEdit then
+            local restored=d.stageRetry and heldRetry and checkpoint and scalarCopy(checkpoint.participants) or nil
+            assert(d.validateEdit(restored)==true,"Setup is not ready to start")
+        else
+            assert(checkpoint and d.validate(scalarCopy(checkpoint),"start")==true,"Saved setup cannot be started")
+        end
+    end
     function self:start()
         if cleanupPending and not self.busy and not stopped then
             current()
@@ -380,8 +538,7 @@ function M.new(d)
         self.busy=true
         operationEpoch=cancellationEpoch
         local preflight,recipes,needsCore=pcall(function()
-            if d.validateEdit then assert(d.validateEdit()==true,"Setup is not ready to start")
-            else assert(checkpoint and d.validate(scalarCopy(checkpoint),"start")==true,"Saved setup cannot be started")end
+            validateStart()
             current()
             local latest,required=capturedRules(true)
             current()
@@ -484,7 +641,7 @@ function M.new(d)
             self.busy=true
             local ok,why=pcall(function()
                 current()
-                assert(d.validate(scalarCopy(checkpoint),"retry")==true,"Saved setup is not ready")
+                assert(d.validate(existingParticipants(),"retry")==true,"Saved setup is not ready")
                 current()
             end)
             self.busy=false
@@ -495,16 +652,13 @@ function M.new(d)
             end
         end
         if checkAvailability and canStart and not cleanupPending then
-                self.busy=true
-                local startOK,startWhy=pcall(function()
-                    if d.validateEdit then assert(d.validateEdit()==true,"Setup is not ready")
-                    else assert(checkpoint and d.validate(scalarCopy(checkpoint),"start")==true,"Saved Core motion is not ready")end
-                    current()
-                end)
-                self.busy=false
-                if not startOK then canStart=false;startUnavailable=tostring(startWhy)end
+            self.busy=true
+            local startOK,startWhy=pcall(function()validateStart();current()end)
+            self.busy=false
+            if not startOK then canStart=false;startUnavailable=tostring(startWhy)end
         end
         return {saved=checkpoint~=nil,retryPending=pendingRetry~=nil,restoreGeneration=restoreGeneration,
+            retryChanges=pendingRetry and scalarCopy(pendingChanges) or nil,
             startCaptureFailed=startCaptureFailed==true,canRetry=canRetry,retryHold=self.retryHold,heldRetry=waiting and heldRetry==true,
             retryFromRun=checkpoint~=nil and fromStart==true,retryUnavailableReason=retryUnavailable,
             retryKeepsHazards=keepsHazards==true,

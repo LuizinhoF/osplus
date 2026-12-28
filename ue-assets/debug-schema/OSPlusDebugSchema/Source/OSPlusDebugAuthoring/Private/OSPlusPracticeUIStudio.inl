@@ -155,17 +155,39 @@ void DeclareStudioInspector(UWidgetBlueprint* P)
 
 void StudioHighlight(Graph& G, UEdGraphPin* E,int32 Index)
 {
+    auto* X=G.Get(*RowName(TEXT("StudioDropBot"),Index));
+    auto* Tip=G.Call(UWidget::StaticClass(),TEXT("SetToolTipText"),X);
+    auto* Prefix=G.ToString(OverlayLocalized(G,TEXT("Remove "),TEXT("Remover ")));
+    G.Link(G.FromString(Concat(G,Prefix,G.In(TEXT("Name")))),G.Pin(Tip,TEXT("InToolTipText")));
+    E=G.Chain(E,Tip);
     auto* Pick=G.Branch(E,G.In(TEXT("Selected")));
     for(bool Active:{false,true})
     {
         auto* Style=G.Call(UButton::StaticClass(),TEXT("SetStyle"),G.Get(*RowName(TEXT("StudioBot"),Index)));
         G.Link(G.Get(Active?TEXT("StudioSelectedStyle"):TEXT("StudioIdleStyle")),G.Pin(Style,TEXT("InStyle")));
-        G.End(G.Chain(Active?Pick->GetThenPin():Pick->GetElsePin(),Style));
+        auto* Styled=G.Chain(Active?Pick->GetThenPin():Pick->GetElsePin(),Style);
+        G.End(G.Visible(Styled,X,Active?TEXT("Visible"):TEXT("Collapsed")));
     }
 }
 
 bool StudioGraphs(UWidgetBlueprint* P,UWidgetBlueprint* R,UWidgetBlueprint* Choice,FString& Errors)
 {
+    {
+        // A wait has sibling controls outside the draggable header. Publish
+        // them only for editable waits, never for a move or a read-only row.
+        Graph G(P,Reset(P,TEXT("OSPlus_SetStudioWait")));
+        auto* E=G.Guard(G.Start(),G.Binary(TEXT("Greater_IntInt"),G.In(TEXT("Index")),InspectorInteger(G,0)));
+        E=G.Guard(E,G.Binary(TEXT("LessEqual_IntInt"),G.In(TEXT("Index")),G.Get(TEXT("SequenceCount"))));
+        auto* Child=G.Call(UPanelWidget::StaticClass(),TEXT("GetChildAt"),G.Get(TEXT("SequenceRows")));
+        G.Link(G.Binary(TEXT("Subtract_IntInt"),G.In(TEXT("Index")),InspectorInteger(G,1)),G.Pin(Child,TEXT("Index")));
+        auto* Row=G.CastTo(Child->GetReturnValuePin(),R->GeneratedClass);
+        E=G.Guard(E,G.Valid(Row));
+        E=G.Visible(E,G.Get(TEXT("StepWaitTools"),R->GeneratedClass,Row),TEXT("SelfHitTestInvisible"));
+        E=G.Enabled(E,G.Get(TEXT("StepWaitMinus"),R->GeneratedClass,Row),G.Binary(TEXT("Greater_IntInt"),G.In(TEXT("Ms")),InspectorInteger(G,0)));
+        E=G.Enabled(E,G.Get(TEXT("StepWaitPlus"),R->GeneratedClass,Row),G.Binary(TEXT("Less_IntInt"),G.In(TEXT("Ms")),InspectorInteger(G,60000)));
+        G.End(E);
+        if(!Check(G,Errors))return false;
+    }
     {
         Graph G(P,Reset(P,TEXT("OSPlus_NotifyIntent")));
         G.End(G.Start());
@@ -212,6 +234,8 @@ bool StudioGraphs(UWidgetBlueprint* P,UWidgetBlueprint* R,UWidgetBlueprint* Choi
         E=Show(G,E,TEXT("StudioPendingLabel"),G.Get(TEXT("StudioWaiting")));
         E=G.Chain(E,G.Own(TEXT("OSPlus_RefreshBehavior")));
         for(const TCHAR* N:{TEXT("StudioRosterGrid"),TEXT("StudioBotTools")})E=G.Enabled(E,G.Get(N),Free);
+        auto* CanRemove=G.Binary(TEXT("BooleanAND"),G.Get(TEXT("StudioCanEdit")),G.Get(TEXT("BotCanRemove")));
+        for(int32 I=0;I<6;++I)E=G.Enabled(E,G.Get(*RowName(TEXT("StudioDropBot"),I)),CanRemove);
         auto* Waiting=G.Branch(E,G.Get(TEXT("StudioWaiting")));
         G.End(Waiting->GetElsePin());
         E=Waiting->GetThenPin();

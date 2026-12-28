@@ -274,7 +274,7 @@ function M.new()
     local self={}
     local file,err,raw,confirm,job,opened,scope,origin,shownPt,direct
     local rows,warning,filtered,page,query,queryRevision
-    local pending,shared,lookupError
+    local pending,shared,lookupError,shownCanMap
     local replacing=false
     local painted,live,liveCore
     -- New preview uses a snapshot without capturing live poses, ability
@@ -289,7 +289,7 @@ function M.new()
         end
     end
     local function reset()
-        direct=nil
+        direct,shownCanMap=nil,nil
         painted,live,liveCore,pending,shared,lookupError=nil,nil,nil,nil,nil,nil
         file,err,raw,confirm,job,opened,scope,origin,shownPt=nil,nil,nil,nil,nil,nil,nil,nil,nil
         self.slot,rows,warning,filtered,page,query,queryRevision=nil,nil,nil,nil,nil,nil,nil
@@ -377,6 +377,8 @@ function M.new()
         local title,detail,known,map,cards
         local visual=w.OSPlus_SetPresetPreview and w.OSPlus_SetPresetBot
         shownPt=pt
+        shownCanMap=ctx.canMap==true
+        local otherMap=file~=nil and ctx.mapId~=file.map
         local fresh,received=self.slot==0,self.slot==RECEIVED
         if file then
             title=file.name
@@ -386,7 +388,7 @@ function M.new()
                 detail,known,map,cards=lines(file,ctx,pt)
             end
             if not known then message=message or (pt and "Mapa, personagem ou despertar indisponível." or "Map, striker or awakening unavailable.")
-            elseif ctx.mapId~=file.map then
+            elseif otherMap and not shownCanMap then
                 message=message or (pt and "Em Configurar treino, troque o mapa para " or "In Set up, change the map to ")..map.."."
             end
         elseif fresh and visual and live and #live>0 then
@@ -438,11 +440,14 @@ function M.new()
         if warning=="io" then message=message or readOnly(pt)end
         local canManage=canWrite and file~=nil and not received
         local shareCaption=pt and "Compartilhar" or "Share"
+        local changeMap=pt and "Trocar mapa" or "Switch map"
         w:OSPlus_SetPresetView(fresh and 0 or received and 4 or 1,title,visual and file and "" or detail,message or "",
-            canWrite and (fresh or file~=nil),canEdit and known==true and ctx.mapId==file.map,
-            canEdit and file~=nil and not received and not shared,busy,saveCaption,pt and "Carregar" or "Load",shareCaption)
+            canWrite and (fresh or file~=nil),canEdit and known==true and (not otherMap or shownCanMap),
+            canEdit and file~=nil and not received and not shared,busy,saveCaption,
+            otherMap and changeMap or (pt and "Carregar" or "Load"),shareCaption)
         local deleteCaption=pt and "Excluir" or "Delete"
-        local confirmCaption=action==SHARE and shareCaption or action==DELETE and deleteCaption or action==LOAD and (pt and "Substituir bots" or "Replace lineup")
+        local confirmCaption=action==SHARE and shareCaption or action==DELETE and deleteCaption
+            or action==LOAD and (otherMap and changeMap or (pt and "Substituir bots" or "Replace lineup"))
             or action and (pt and "Substituir" or "Replace") or ""
         w:OSPlus_SetLibraryActions(canManage,canManage,deleteCaption,action~=nil,"",confirmCaption)
         local author=shared and shared.creator or file and file.creator
@@ -469,6 +474,39 @@ function M.new()
         assert(not roster.error,roster.error)
         assert(roster.canManageShared and not roster.pending,"Practice setup is busy")
         return roster,scenario
+    end
+    -- Return to the preview, never to a destructive action. A new world has
+    -- its own catalog, lineup, ownership and confirmation requirements.
+    function self:resumePreview(w,ctx,pt,preview)
+        if opened or ctx.mapId~=preview.map or ctx.revision~=preview.revision then return false end
+        local received=preview.slot==RECEIVED
+        if received then
+            file=store.fromPortable(preview.bytes)
+            if not file then return false end
+            file.creator=preview.creator
+            if file.map~=ctx.mapId or not store.validate(file) then reset();return false end
+        end
+        origin,scope=3,session(ctx,ctx.revision)
+        query,page=preview.query or "",preview.page or 1
+        reload(ctx,false)
+        w:OSPlus_Open(8)
+        if not w.IsOpen or w.ActiveKind~=8 then reset();return false end
+        opened=true
+        w:OSPlus_SetLibrarySearch(query)
+        queryRevision=w.OverlayLibraryQueryRevision
+        if received then
+            self.slot=RECEIVED
+            w:OSPlus_SetPresetName(file.name)
+        else
+            read(w,preview.slot)
+            if raw~=preview.bytes then
+                reload(ctx,true)
+                browse(w,ctx,pt,reason("changed",pt))
+                return true
+            end
+        end
+        show(w,ctx,pt)
+        return true
     end
     local function currentLineup(w,ctx,pt,roster,scenario)
         previewRoster(roster,scenario)
@@ -732,6 +770,31 @@ function M.new()
             end
             saved(w,ctx,pt,id,nil,message);return
         end
+        if action==LOAD and file and ctx.mapId~=file.map then
+            local _,known,map=lines(file,ctx,pt)
+            if not known or not ctx.canMap or not p.chooseMap then show(w,ctx,pt);return end
+            local roster,scenario=stable(p,ctx)
+            local replace=scenario.saved or scenario.canRetry
+            local launch=scenario.corePositioned or scenario.coreAimed or (scenario.coreSpeed or 0)>0
+            if replace or launch or #roster.roster>1 or prior then
+                local key=table.concat({file.map,scenario.generation,p.botRuleGeneration(),tostring(replace),tostring(launch)},":")
+                local question=(pt and "Ir para " or "Switch to ")..map
+                if replace then question=question..(pt and " e apagar o ponto de Repetir" or " and clear the Retry point")
+                elseif launch then question=question..(pt and " e redefinir o lançamento" or " and reset the Core launch") end
+                if prompt(key,question.."?",bots(roster)) then return end
+            end
+            local bytes=self.slot==RECEIVED and store.portable(file) or raw
+            if not bytes then show(w,ctx,pt,reason("invalid",pt));return end
+            local ok,result=pcall(p.chooseMap,file.map,revision,{slot=self.slot,bytes=bytes,
+                creator=file.creator,query=query,page=page})
+            if not ok or type(result)~="table" or result.unchanged then
+                if p.log then p.log("PRESET map switch refused: "..tostring(result)) end
+                show(w,ctx,pt,pt and "Não foi possível trocar o mapa. Tente de novo." or "Could not switch maps. Try again.")
+                return
+            end
+            reset()
+            return "mapTravel"
+        end
         if action==LOAD and file and ctx.mapId==file.map and select(2,lines(file,ctx,pt))then
             local roster,scenario=stable(p,ctx)
             local proposed,why=plan(file,roster,pt)
@@ -763,7 +826,7 @@ function M.new()
         local accepted=intent and revision==w.OverlayPendingRevision and revision==ctx.revision
         if intent then w:OSPlus_ClearOverlayIntent() end
         local current=session(ctx,revision)
-        if not inLibrary and not (accepted and action==OPEN and w.IsOpen and (w.ActiveKind==3 or w.ActiveKind==6))then
+        if not inLibrary and not (accepted and action==OPEN and w.IsOpen and (w.ActiveKind==3 or w.ActiveKind==6 or w.ActiveKind==7))then
             local notice
             if job then
                 if ctx.host and current==scope then
@@ -797,7 +860,7 @@ function M.new()
                 browse(w,ctx,pt);return
             end
             if not opened then return end
-            if shownPt~=pt then
+            if shownPt~=pt or file and file.map~=ctx.mapId and shownCanMap~=(ctx.canMap==true) then
                 -- Keep the query, draft name, selected file and file revision.
                 -- No old action can cross a language or layout change.
                 confirm=nil
@@ -824,7 +887,7 @@ function M.new()
                     if confirm then confirm=nil;show(w,ctx,pt)end
                     return
                 end
-                request(w,p,revision,ctx,action,pt)
+                return request(w,p,revision,ctx,action,pt)
             elseif pending then complete(w,ctx,pt)
             elseif confirm and (confirm.deadline<=os.time() or not ctx.ready or not ctx.canManageShared or not ctx.setupHeld)then
                 confirm=nil;show(w,ctx,pt)
@@ -854,7 +917,7 @@ function M.new()
             elseif opened then browse(w,ctx,pt,message)
             else w:OSPlus_SetStatus(message)end
         end
-        return job~=nil,replacing
+        return job~=nil,replacing,nil,ok and why=="mapTravel"
     end
     return self
 end

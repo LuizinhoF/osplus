@@ -111,9 +111,82 @@ function prepareShortcuts()
   return not M.inputBlocked(WORLD,PC,action) and M.openShortcut(action,SHORTCUT)
  end
 end
+function preparePlay()
+ prepareShortcuts()
+ NOW=100;os.time=function()return NOW end
+ VERSION=1;LABEL='F8';COMMAND=nil
+ function PROVIDER.playAccess(previous,revision,world,pc)
+  assert(revision==1 and world==WORLD and pc==PC)
+  if not VERSION then return end
+  if previous==VERSION then return VERSION,nil,COMMAND end
+  return VERSION,LABEL,COMMAND
+ end
+ function PICKER:OSPlus_SetPlayHUD(passive,hint)
+  self.passive=passive;self.hint=hint;self.playWrites=(self.playWrites or 0)+1
+ end
+ function controls()
+  assert(press('open_controls') and M.takeIntent())
+  M.tick()
+ end
+end
 '''
 
 CASES = {
+    'play opens with no interactive controls and a short localized cue that expires without redraws during idle': '''
+      preparePlay();M.tick()
+      assert(PICKER.passive and PICKER.hint=='F8 · Practice controls' and PICKER.playWrites==1)
+      for i=1,30 do M.tick()end;assert(PICKER.playWrites==1)
+      NOW=106;M.tick();assert(PICKER.hint=='' and PICKER.passive and PICKER.playWrites==2)
+      controls();assert(not PICKER.passive and not PICKER.IsOpen and not OPENED)
+      controls();assert(PICKER.passive and PICKER.hint=='')
+      upvalue(TICK,'state').language='pt-BR';VERSION=2;LABEL='Ctrl+K';M.tick()
+      assert(PICKER.hint=='Ctrl+K · Controles de treino')
+    ''',
+    'explicitly unbound controls leave the field safe with a Settings route until assigned': '''
+      preparePlay();LABEL='';M.tick()
+      assert(PICKER.passive and PICKER.hint:find('Esc → Controls',1,true))
+      SETTINGS.DisplayState=2;notify();M.tick();assert(PICKER.passive and PICKER.hint=='')
+      LABEL='F9';VERSION=2;SETTINGS.DisplayState=0;notify();M.tick()
+      assert(PICKER.hint:find('F9') and PICKER.passive)
+      controls();assert(not PICKER.passive)
+    ''',
+    'play controls return to passive after friends, each utility, start, retry or shortcut': '''
+      preparePlay();M.tick()
+      for _,action in ipairs({2,3,5,6,7,8})do
+        controls();assert(not PICKER.passive)
+        PICKER.OverlayPendingAction=action;M.tick();assert(PICKER.passive)
+        PICKER.OverlayPendingAction=0
+      end
+      controls();COMMAND=1;M.tick();assert(PICKER.passive)
+    ''',
+    'hidden play controls never block menu shortcuts, suspended editing or placement': '''
+      preparePlay();M.tick();assert(PICKER.passive)
+      assert(press('open_strikers'));M.tick();assert(PICKER.IsOpen and not PICKER.passive and OPENED==1)
+      PICKER:OSPlus_Close();M.tick();assert(PICKER.passive)
+      for _,field in ipairs({'OverlayPaused','StudioRetryConfirm','BotPlacing'})do
+        PICKER[field]=true;M.tick();assert(not PICKER.passive and not press('open_controls'))
+        PICKER[field]=false;M.tick();assert(PICKER.passive)
+      end
+      SHORTCUT.canEditArena=false;controls();assert(not PICKER.passive and not PICKER.IsOpen)
+      VERSION=nil;M.tick();assert(PICKER.passive)
+    ''',
+    'opening controls rechecks native focus and never reopens on return from settings or chat': '''
+      preparePlay();M.tick();assert(press('open_controls'))
+      assert(not press('open_controls'));CHAT.IsTyping=true;M.tick()
+      assert(PICKER.passive and not press('open_controls'))
+      CHAT.IsTyping=false;chatNotify('CloseInput');M.tick();assert(PICKER.passive)
+      controls();assert(not PICKER.passive)
+      SETTINGS.DisplayState=2;notify();M.tick();assert(PICKER.passive)
+      SETTINGS.DisplayState=0;notify();M.tick();assert(PICKER.passive)
+    ''',
+    'a passive queue label survives the entry cue without making any control clickable': '''
+      preparePlay();M.tick()
+      upvalue(TICK,'state').playQueue='Searching · Flex'
+      M.tick();assert(PICKER.hint:find('F8') and PICKER.hint:find('Flex') and PICKER.passive)
+      NOW=200;M.tick();assert(PICKER.hint=='Searching · Flex' and PICKER.passive)
+      controls();assert(PICKER.hint=='' and not PICKER.passive)
+      controls();assert(PICKER.hint=='Searching · Flex' and PICKER.passive)
+    ''',
     'single Settings discovery per Esc transition, fresh input check on concurrent action': '''
       prepareTick();setUp(TICK,'refreshNativeCharacterMenu',REFRESH)
       M.tick();scans(1,1)
@@ -217,8 +290,10 @@ CASES = {
     ''',
     'binding cannot clobber a HUD action, placement, pending edit or text field': '''
       prepareShortcuts()
-      for _,field in ipairs({'PendingBusy','PendingReady','OverlayBusy','OverlayPresetBusy','StudioWaiting','BotPlacing','IsOpen'})do
-       PICKER[field]=true;assert(not press('open_players') and not PICKER.OpenRequestReady);PICKER[field]=false
+      for _,field in ipairs({'PendingBusy','PendingReady','OverlayBusy','OverlayPresetBusy','StudioWaiting','StudioRemoving','BotPlacing','IsOpen'})do
+       PICKER[field]=true
+       assert(M.inputBlocked(WORLD,PC) and not press('open_controls') and not press('open_players') and not PICKER.OpenRequestReady)
+       PICKER[field]=false
       end
       for _,field in ipairs({'QueuePendingAction','OverlayPendingAction','SetupPendingAction','BotPendingAction','SequencePendingAction','ScenarioPendingAction'})do
        PICKER[field]=1;assert(not press('open_maps') and not PICKER.OpenRequestReady)
@@ -418,6 +493,12 @@ CASES = {
     'real tick forces fresh discovery for a selection request': '''
       prepareTick();M.tick();replaceChat(nil,true);PICKER.IsOpen=true;PICKER.PendingReady=true
       M.tick();assert(DISPLAY_BLOCKED and QUEUE_BLOCKED and CONSUMED==1);scans(2,2)
+    ''',
+    'a library map change retires this tick before bot or second picker input': '''
+      prepareTick()
+      setUp(TICK,'setupUI',{tick=function()SWITCHED=true;return 'mapTravel' end})
+      setUp(TICK,'botUI',{tick=function()OLD_BOT_TICK=true end})
+      M.tick();assert(SWITCHED and not OLD_BOT_TICK and not CONSUMED)
     ''',
     'real tick forces fresh discovery before handing a queue action to the coordinator': '''
       prepareTick();M.tick();replaceChat(nil,true);PICKER.QueuePendingAction=1

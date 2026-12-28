@@ -191,6 +191,10 @@ end
 -- Only real child menus create a return path. Personal tabs, the HUD and
 -- shortcuts are entry points. No screen, pawn or input wrapper is retained.
 local STRIKERS,AWAKENINGS,SETUP,MAPS,BOTS,DRILLS,SAVED=1,2,3,4,6,7,8
+local setupTabs={[41]=SETUP,[42]=BOTS,[43]=DRILLS,[44]=SAVED}
+local function inSetupTabs(page)
+    return page==SETUP or page==BOTS or page==DRILLS or page==SAVED
+end
 local BACK=28
 local SAVE_SETUP=15 -- SetupPendingAction, independent of the overlay's library actions.
 function M.new(p,botUI)
@@ -215,11 +219,13 @@ function M.new(p,botUI)
         local path=self.route
         if not page then self.route=nil;return end -- Close resets the BP flag.
         local previous=path and path[#path]
-        if page==previous and not root then return end
         if previous==STRIKERS and page==BOTS and self.target and self.target.spawn and botUI and botUI.spawn then
             botUI.spawn.origin=self.target.parent
         end
-        if root or not path or page==SETUP then
+        if page==previous and not root then
+            -- A library preview shares its page with the list.
+            if page~=SAVED then return end
+        elseif root or not path or page==SETUP then
             path={page}
         elseif page==path[#path-1] then
             path[#path]=nil
@@ -235,15 +241,41 @@ function M.new(p,botUI)
             path={page}
         end
         self.route=path
-        local available=#path>1
+        local available=#path>1 or page==SAVED and w.OverlayBrowsing==false
         if w.OverlayCanBack~=available and w.OSPlus_SetBackAvailable then w:OSPlus_SetBackAvailable(available) end
+    end
+    -- Tabs are peers. Keep a drill picker or saved preview as a child of
+    -- its tab, without making Back replay every tab the player visited.
+    local function switchTab(ctx,w,blocked,tab)
+        local source=w.ActiveKind
+        local allowed=not blocked and ctx.ready and ctx.host and ctx.canManageShared
+            and w.OverlayPendingRevision==ctx.revision and w.SessionRevision==ctx.revision
+            and w.IsOpen and w.OverlayBackKind==source and inSetupTabs(source) and tab~=source
+            and (source~=SAVED or w.OverlayBrowsing==true)
+            and not self.retryPrompt and not w.StudioRetryConfirm and not competingIntent(w)
+            and not w.StudioWaiting and not w.PendingBusy and not w.OverlayBusy
+            and not self.scenePlacement and not (botUI and (botUI.spawn or botUI.operation))
+            and (w.ScenarioPendingAction or 0)==0
+        if allowed and tab==SAVED and p.captureBotLayout then
+            -- The library owns the navigation and clears the original click.
+            return 15
+        end
+        w:OSPlus_ClearOverlayIntent()
+        if not allowed or tab==SAVED then return 0 end
+        if self.presets then self.presets:stop();self.presets=nil end
+        self.overlayError=nil
+        w:OSPlus_SetStatus("")
+        w:OSPlus_Navigate(tab)
+        self:syncNavigation(w,true)
+        self.generation,self.studioSignature,self.overlayGeneration=nil,nil,nil
+        return 0
     end
     local function back(w,ctx,blocked,pt)
         local revision,source=w.OverlayPendingRevision,w.OverlayBackKind
         w:OSPlus_ClearOverlayIntent()
         local route=self.route
         local parent=route and route[#route-1]
-        if not parent or blocked or revision~=ctx.revision or revision~=w.SessionRevision
+        if not route or (not parent and source~=SAVED) or blocked or revision~=ctx.revision or revision~=w.SessionRevision
             or not w.IsOpen or not w.OverlayCanBack or source~=w.ActiveKind or source~=route[#route]
             or w.BotPlacing or w.StudioWaiting or w.OpenRequestReady or w.OverlayPresetBusy or w.OverlayBusy
             or (w.SetupPendingAction or 0)~=0 or (w.SequencePendingAction or 0)~=0
@@ -259,6 +291,7 @@ function M.new(p,botUI)
             if not ctx.host or not ctx.ready or not ctx.canManageShared then return end
             if self.presets:back(w,p,revision,ctx,pt) then return end
         end
+        if not parent then return end
         w:OSPlus_Navigate(parent)
         if w.ActiveKind~=parent then return end
         self:syncNavigation(w)
@@ -449,8 +482,18 @@ function M.new(p,botUI)
         return (target.name or "Bot")..(pt and ": Revise a sequência antes de iniciar."
             or ": Review this sequence before starting.")
     end
-    function self:publishStudio(snapshot,w,allowed,botStatus,ctx,pt)
-        if not w.OSPlus_BeginStudioRoster then return end
+    local function botStatusText(snapshot,pt)
+        local status=snapshot.status or ""
+        if status==DEFAULT_LINEUP_HINT then return "" end
+        if status~="" and not setupStatusPt[status] then
+            p.log("SETUP bot status unavailable: "..tostring(status))
+            status="Bot setup failed. Check the roster before adding another bot."
+        end
+        return pt and setupStatusPt[status] or status
+    end
+    -- A confirmed placement belongs to the session even if the inspector
+    -- closes before the host finishes the spawn. Only rendering needs a page.
+    local function resolveStudio(snapshot,w,botStatus,ctx,pt)
         local bots,selected,created,previous={},nil,nil,nil
         local operation=botUI and botUI.operation
         local token=botUI and botUI.token or ""
@@ -481,31 +524,45 @@ function M.new(p,botUI)
                     botUI:select(previous.token)
                     token,selected=previous.token,previous
                 end
-                if snapshot.status~="Bot ready" and snapshot.status~="Bot removed" then w:OSPlus_SetStatus(botStatus) end
+                if not operation.template and snapshot.status~="Bot ready" and snapshot.status~="Bot removed" then w:OSPlus_SetStatus(botStatus) end
             end
         end
-        if botUI and not botUI.spawn and snapshot.pending~=true and created and created.ready~=false
-            and self.studioCreatedToken~=created.token then
+        local fresh=botUI and not botUI.spawn and not snapshot.pending and created and created.ready~=false
+            and self.studioCreatedToken~=created.token
+        if fresh then
             botUI:select(created.token)
             token,selected=created.token,created
             self.studioCreatedToken=created.token
-            -- The coordinator assigns its token before it finishes placement.
-            -- Consume exactly one successful acknowledgement, never the last
-            -- bot from a previous operation or an unrelated roster refresh.
-            if operation and operation.kind==6 and operation.template and snapshot.status=="Bot ready"
-                and created.ready==true and created.canEdit==true and operation.token~=created.token then
-                local ok,reason=botUI:applyTemplate(ctx,w,pt,created.token,operation.template)
-                if not ok then
-                    self.overlayError=(pt and "Bot adicionado. " or "Bot added. ")..reason
-                    self.drillFeedback=self.overlayError
-                    self.overlayGeneration=nil
-                    w:OSPlus_SetStatus(self.overlayError)
-                end
-            end
         elseif botUI and not selected and not botUI.spawn and snapshot.pending~=true and bots[1] then
             botUI:select(bots[1].token)
             token,selected=bots[1].token,bots[1]
         end
+        if operation and operation.kind==6 and operation.template and not snapshot.pending then
+            -- The coordinator assigns its token before it finishes placement.
+            -- Consume exactly one successful acknowledgement, never the last
+            -- bot from a previous operation or an unrelated roster refresh.
+            local problem
+            if snapshot.status~="Bot ready" and botStatus~="" then problem=botStatus
+            elseif snapshot.status=="Bot ready" and fresh and created.ready==true and created.canEdit==true
+                and operation.token~=created.token and operation.characterId and operation.characterId==created.characterId
+                and operation.team==created.team then
+                local ok,reason=botUI:applyTemplate(ctx,w,pt,created.token,operation.template)
+                if not ok then problem=(pt and "Bot adicionado. " or "Bot added. ")..reason end
+            else
+                problem=pt and "Confira a lista de bots antes de iniciar." or "Check the roster before starting."
+            end
+            if problem then
+                self.overlayError=problem
+                self.drillFeedback={message=problem,page=w.IsOpen and w.ActiveKind or 0}
+                self.overlayGeneration=nil
+                w:OSPlus_SetStatus(problem)
+            end
+        end
+        return bots,selected,token
+    end
+    function self:publishStudio(snapshot,w,allowed,botStatus,ctx,pt)
+        if not w.OSPlus_BeginStudioRoster then return end
+        local bots,selected,token=resolveStudio(snapshot,w,botStatus,ctx,pt)
         -- Keep only scalar publication signatures across frames. Native data is
         -- verified by the provider and forwarded in this same game-thread call;
         -- BP resolves its own portrait and keeps its expanded details/step state.
@@ -641,12 +698,49 @@ function M.new(p,botUI)
         -- Setup and Bots render a footer. Other pages use the field HUD.
         return w.IsOpen and w.ActiveKind or 0
     end
-    function self:showRetry(w,pt,page)
+    local function retrySummary(changes,pt)
+        if not changes or not changes[1] then return "" end
+        local labels=pt and {wait="Espera",reaction="Reação",rules="Instruções",level="Nível",
+            position="Posição",launch="Lançamento",overtime="Prorrogação"}
+            or {wait="Wait",reaction="Reaction",rules="Instructions",level="Level",
+                position="Position",launch="Core launch",overtime="Overtime"}
+        local roster=p.setupSnapshot().roster
+        local names,bots={},{}
+        for _,row in ipairs(roster)do
+            if row.isBot then bots[#bots+1]=row
+            else names[row.token]=row.isLocal and (pt and "Você" or "You") or row.name end
+        end
+        for i,label in ipairs(studioLabels(bots))do names[bots[i].token]=label end
+        local lines={pt and "Descartar alterações?" or "Discard changes?"}
+        if changes.count>#changes then lines[1]=lines[1].."  (+"..(changes.count-#changes)..")" end
+        for _,item in ipairs(changes)do
+            local returning=item.kind=="restoreBot"
+            local name=returning and item.restored or names[item.token]
+            local label=returning and (pt and "Restaurar bot" or "Restore bot") or labels[item.kind]
+            if name then
+                local cut=utf8.offset(name,11)
+                if cut and cut<=#name then name=name:sub(1,cut-1).."…" end
+                label=name.." · "..label
+            end
+            if type(item.now)=="number" and type(item.restored)=="number" then
+                label=label..(pt and " %g para %g" or " %g to %g"):format(item.now,item.restored)
+                    ..(item.kind=="level" and "" or " ms")
+            end
+            lines[#lines+1]=label
+        end
+        return table.concat(lines,"\n")
+    end
+    function self:showRetry(w,pt,page,snapshot)
         if not w.OSPlus_SetRetryPending then return end
         pt=pt==true
-        if self.retryPrompt~=page or self.retryLocale~=pt then
+        local generation=page and snapshot and snapshot.generation
+        if self.retryPrompt~=page or self.retryLocale~=pt or self.retryGeneration~=generation then
+            if page and w.OSPlus_SetRetrySummary then
+                local ok,preview=pcall(retrySummary,snapshot and snapshot.retryChanges,pt)
+                w:OSPlus_SetRetrySummary(ok and preview or "")
+            end
             w:OSPlus_SetRetryPending(page~=nil,pt)
-            self.retryPrompt,self.retryLocale=page,pt
+            self.retryPrompt,self.retryLocale,self.retryGeneration=page,pt,generation
         end
     end
     function self:cancelRetry(ctx,w,pt)
@@ -663,6 +757,13 @@ function M.new(p,botUI)
         if not p.scenarioSnapshot or not w.OSPlus_SetOverlayState then return end
         local action=w.OverlayPendingAction or 0
         local page=w.IsOpen==true and (w.ActiveKind==3 or w.ActiveKind==6)
+        local operation=botUI and botUI.operation
+        -- Drop a trial intent from the previous frame without delaying the
+        -- host acknowledgement or starting a bot whose drill was refused.
+        if operation and operation.template and trialCommands[action] then
+            w:OSPlus_ClearOverlayIntent()
+            action=0
+        end
         if not page then self.editVisit=false end
         if action~=0 then
             local revision=w.OverlayPendingRevision
@@ -775,6 +876,13 @@ function M.new(p,botUI)
                 self.overlayGeneration,self.scenarioGeneration=nil,nil
             end
         end
+        -- The native transition makes shared controls available again on
+        -- completion. Until then keep StudioWaiting set for field shortcuts.
+        if not page and operation and operation.template and not blocked and ctx.ready and ctx.host
+            and ctx.canManageShared and w.SessionRevision==ctx.revision then
+            local setup=p.setupSnapshot()
+            if not setup.pending then resolveStudio(setup,w,botStatusText(setup,pt),ctx,pt) end
+        end
         local generation=p.scenarioGeneration()
         -- Asset/character readiness can change without a roster or checkpoint
         -- edit. Use the already-pushed capability state to retire a cached busy
@@ -864,6 +972,8 @@ function M.new(p,botUI)
                 end
             elseif snapshot.retryKeepsHazards and (paused or snapshot.canRetry) then
                 status=pt and "Os obstáculos do mapa não serão restaurados." or "Retry keeps map hazards live."
+            elseif paused and w.OSPlus_SetRetrySummary then
+                status=""
             elseif snapshot.retryFromRun and snapshot.canRetry and paused then
                 status=pt and "Iniciar salva alterações · Repetir volta ao último início"
                     or "Start saves edits · Retry restores the last start"
@@ -908,7 +1018,7 @@ function M.new(p,botUI)
         if snapshot.retryPending and (not prompt or competingIntent(w)) then
             self:cancelRetry(ctx,w,pt)
         else
-            self:showRetry(w,pt,prompt)
+            self:showRetry(w,pt,prompt,snapshot)
         end
     end
     function self:scenarioTick(ctx,w,blocked,pt)
@@ -1061,11 +1171,11 @@ function M.new(p,botUI)
         -- A refused drill leaves an editable bot. Retire just that warning
         -- when leaving the editor or beginning a correction, so it cannot
         -- cover the next recipe, placement error or Retry status.
-        if self.drillFeedback and (not w.IsOpen or w.ActiveKind~=BOTS
+        if self.drillFeedback and (self.drillFeedback.page~=promptPage(w)
             or (w.SequencePendingAction or 0)~=0 or (w.BotPendingAction or 0)~=0
             or (w.SetupPendingAction or 0)~=0 or (w.ScenarioPendingAction or 0)~=0
             or (w.OverlayPendingAction or 0)~=0) then
-            if self.overlayError==self.drillFeedback then
+            if self.overlayError==self.drillFeedback.message then
                 self.overlayError=nil
                 w:OSPlus_SetStatus("")
             end
@@ -1078,14 +1188,31 @@ function M.new(p,botUI)
             w:OSPlus_SetStatus("")
         end
         local intent=w.OverlayPendingAction or 0
+        local tab=setupTabs[intent]
+        if tab then intent=switchTab(ctx,w,blocked,tab) end
         if intent==25 or intent==26 or intent==27 then
             self:personalTick(ctx,w,blocked,pt,intent)
             intent=0
         else self:personalTick(ctx,w,blocked,pt) end
-        -- Only Open may construct a browser. A delayed row/confirmation
-        -- intent after travel must never reopen a setup in the next world.
+        -- Map travel may return a preview once. Give any newer input or
+        -- native focus owner priority, even if it only lasts one tick.
+        if ctx.libraryPreviewPending and p.takeLibraryPreview then
+            local preview=p.takeLibraryPreview(ctx)
+            if preview and not self.presets and not blocked and not w.IsOpen and not w.PendingBusy
+                and not competingIntent(w) and intent==0 and (w.ScenarioPendingAction or 0)==0
+                and ctx.host and ctx.ready and ctx.canManageShared and ctx.setupHeld
+                and w.SessionRevision==ctx.revision then
+                local browser=require("practice_preset_ui").new()
+                if browser:resumePreview(w,ctx,pt,preview) then
+                    self.presets=browser
+                    self.route={SETUP}
+                    self:syncNavigation(w)
+                end
+            end
+        end
+        -- A delayed row/confirmation intent cannot open a new browser.
         if not self.presets and ((intent>=15 and intent<=24) or (intent>=31 and intent<=40)) then
-            if intent==15 and p.captureBotLayout and w.IsOpen and (w.ActiveKind==SETUP or w.ActiveKind==BOTS)
+            if intent==15 and p.captureBotLayout and w.IsOpen and (w.ActiveKind==SETUP or w.ActiveKind==BOTS or tab==SAVED and w.ActiveKind==DRILLS)
                 and ctx.host and ctx.ready and not blocked and w.OverlayPendingRevision==ctx.revision
                 and w.SessionRevision==ctx.revision then
                 self.presets=require("practice_preset_ui").new()
@@ -1095,8 +1222,10 @@ function M.new(p,botUI)
             end
         end
         if self.presets then
-            local busy,replacing,interrupted=self.presets:tick(w,p,ctx.revision,ctx,intent,
+            local busy,replacing,interrupted,travelling=self.presets:tick(w,p,ctx.revision,ctx,intent,
                 blocked or (botUI and (botUI.spawn~=nil or botUI.operation~=nil)) or self.scenePlacement~=nil,pt)
+            if travelling then return "mapTravel" end
+            if tab==SAVED and intent==15 and w.ActiveKind==SAVED then self:syncNavigation(w,true) end
             if replacing then
                 if botUI then botUI:stop() end
                 self.studioCreatedToken,self.studioSignature,self.studioToken=nil,nil,nil
@@ -1221,7 +1350,7 @@ function M.new(p,botUI)
         end
         if not page or blocked then
             refreshSave(ctx,w,true)
-            if botUI and botUI.operation and botUI.operation.visible and w.OSPlus_SetStudioPending then
+            if botUI and botUI.operation and not botUI.operation.template and botUI.operation.visible and w.OSPlus_SetStudioPending then
                 w:OSPlus_SetStudioPending("")
                 botUI.operation.visible=false
             end
@@ -1239,13 +1368,7 @@ function M.new(p,botUI)
         if not self.spawnTeam then self.spawnTeam=(snapshot.defaultBotTeam==1 or snapshot.defaultBotTeam==2) and snapshot.defaultBotTeam or 2 end
         local canSpawn=allowed and snapshot.canManageShared==true and snapshot.canSpawnBots==true
             and snapshot.pending~=true and #snapshot.roster<MAX_ROWS
-        local botStatus=snapshot.status or ""
-        if botStatus==DEFAULT_LINEUP_HINT then botStatus="" end
-        if botStatus~="" and not setupStatusPt[botStatus] then
-            p.log("SETUP bot status unavailable: "..tostring(botStatus))
-            botStatus="Bot setup failed. Check the roster before adding another bot."
-        end
-        if pt then botStatus=setupStatusPt[botStatus] or botStatus end
+        local botStatus=botStatusText(snapshot,pt)
         local botControls=table.concat({tostring(canSpawn),tostring(self.spawnTeam),botStatus},"|")
         if self.botControls~=botControls then
             w:OSPlus_SetSetupBotControls(canSpawn,self.spawnTeam,botStatus)

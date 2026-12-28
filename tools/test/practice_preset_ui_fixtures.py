@@ -296,6 +296,35 @@ end
 function loading()
     seed(1);open();assert(tick(21) and #spawned==1 and view.busy,logged)
 end
+function differentMap(shared)
+    ctx.canMap=true
+    layout.map='GTD_DemonDais'
+    switches=0
+    p.chooseMap=function(id,rev,preview)
+        assert(id==layout.map and rev==10 and sc.paused and ctx.setupHeld)
+        switches=switches+1
+        if travelRejected then error('travel rejected')end
+        assert(preview.bytes and not preview.roster and not preview.world)
+        preview.map=id;preview.revision=rev;nextPreview=preview
+        return {}
+    end
+    if shared then libraryOpen();receive(assert(codec.portable(layout)))
+    else seed(1);open()end
+end
+function arrive()
+    ui:stop();setupPage()
+    ctx.world={GetAddress=function()return 981 end}
+    ctx.mapId=layout.map;ctx.libraryPreviewPending=true
+    sc.saved=false;sc.canRetry=false;sc.generation=2
+    w.IsOpen=false
+    w.OSPlus_SetBackAvailable=function(self,v)self.OverlayCanBack=v end
+    function p.takeLibraryPreview(context)
+        assert(context==ctx)
+        ctx.libraryPreviewPending=false
+        local preview=nextPreview;nextPreview=nil
+        return preview
+    end
+end
 -- Use the shipping Setup mailbox for the end-to-end editor cases. All
 -- domain, widget, focus and ownership methods beyond that boundary are doubles.
 function setupPage()
@@ -315,8 +344,9 @@ function setupPage()
             row.name=row.customName or 'Player';row.level=3;row.maxLevel=10
         end
         w.OverlayPendingRevision=10;w.OverlayPendingAction=intent or 0
-        controller:tick(ctx,w,false,pt)
+        local disposition=controller:tick(ctx,w,false,pt)
         assert(w.OverlayPendingAction==0 and w.ScenarioPendingAction==0)
+        return disposition
     end
 end
 function saveFooter(page)
@@ -864,7 +894,7 @@ CASES = {
         pt=true;tick();assert(view.a=='Atualizar' and reads==before and input=='My changes')
         pt=false;tick();assert(view.a=='Update' and reads==before and input=='My changes')
     ''',
-    'different map or unknown character blocks loading': '''
+    'different map without travel access or unknown character blocks loading': '''
         layout.map='GTD_DemonDais';seed(1);open();tick(21)
         assert(not view.load and view.note:find('In Set up, change the map to Demon Dais',1,true) and loads==0)
         layout.map=ctx.mapId;layout.bots[2].characterId='CD_Unknown';seed(1);tick(24);tick(21)
@@ -972,6 +1002,75 @@ CASES = {
         blockedCore=false;tick(21);coreFail=true;tick(31)
         assert(w.ActiveKind==8 and view.note:find('Core') and not loadedCore and finished==1,logged)
     ''',
+    'a library map switch ends the current Setup tick before any old-world roster reads': '''
+        setupPage();ctx.canMap=true;layout.map='GTD_DemonDais';seed(1)
+        p.chooseMap=function(id,rev,preview)
+            assert(id==layout.map and rev==10 and preview.slot==1)
+            p.scenarioGeneration=function()error('old world was already sealed')end
+            nextPreview=preview;preview.map=id;preview.revision=rev
+            return {}
+        end
+        dispatch(15);dispatch(35)
+        assert(dispatch(21)=='mapTravel' and nextPreview and loads==0)
+        arrive();dispatch();assert(view.load and view.title==layout.name and not nextPreview and loads==0)
+    ''',
+    'host switches maps once and the destination preview waits for a fresh Load': '''
+        differentMap();assert(view.load and view.b=='Switch map')
+        tick(21);assert(switches==1 and nextPreview.slot==1 and loads==0 and #spawned==0)
+        arrive();dispatch()
+        assert(w.IsOpen and w.ActiveKind==8 and w.OverlayCanBack and view.load and view.b=='Load')
+        assert(view.title==layout.name and not view.cancel and not nextPreview and sc.paused)
+        dispatch(31);assert(loads==0 and #spawned==0)
+        dispatch(21);assert(loads==1 and #spawned==1,logged)
+    ''',
+    'shared code travels without a second fetch, save, or silent lineup replacement': '''
+        pt=true;differentMap(true);add('old',layout.bots[1])
+        assert(view.load and view.b=='Trocar mapa')
+        sc.saved=true;tick(21)
+        assert(view.cancel and view.confirm=='Trocar mapa' and view.note:find('Repetir') and switches==0)
+        tick(34);assert(not view.cancel and switches==0 and sc.saved)
+        tick(21);tick(31);assert(switches==1 and nextPreview.slot==4)
+        arrive();dispatch();dispatch()
+        assert(view.load and view.slot==4 and view.b=='Carregar' and view.author=='por Déa/雪')
+        assert(view.a=='Salvar cópia' and not view.cancel and writes==0 and loads==0)
+        noRequest();dispatch(21);assert(view.confirm=='Substituir bots' and loads==0 and #removed==0)
+    ''',
+    'a stale confirmation or lost map permission cannot send travel': '''
+        differentMap();sc.saved=true;tick(21)
+        generation=2;tick(31);assert(switches==0 and view.cancel)
+        ctx.canMap=false;tick(31);assert(not view.load and not view.cancel and switches==0)
+        ctx.canMap=true;tick();assert(view.load)
+        tick(31);tick(21,false,9);assert(switches==0)
+        tick(21);clock=115;tick(31);assert(not view.cancel and switches==0)
+    ''',
+    'a failed map switch retains the preview and does not retry itself': '''
+        differentMap();travelRejected=true;tick(21);tick();tick()
+        assert(switches==1 and not nextPreview and view.load and view.note:find('Could not switch'))
+        assert(w.IsOpen and w.ActiveKind==8 and loads==0 and writes==0)
+    ''',
+    'local setup changed in transit returns to the library with a warning': '''
+        differentMap();tick(21);put(1,'changed file')
+        arrive();dispatch();assert(w.OverlayBrowsing and library.note~='' and loads==0)
+    ''',
+    'Back from a returned preview reaches the library with no load': '''
+        differentMap();tick(21);arrive();dispatch()
+        w.OverlayBackKind=8;dispatch(28)
+        assert(w.IsOpen and w.ActiveKind==8 and w.OverlayBrowsing and not nextPreview and loads==0)
+    ''',
+    **{'map preview does not steal focus or load after '+reason: '''
+        differentMap(true);tick(21);arrive()
+        '''+change+'''
+        dispatch();dispatch()
+        assert(not nextPreview and not w.IsOpen and loads==0 and #spawned==0)
+    ''' for reason,change in {
+        'a revision change':'nextPreview.revision=9',
+        'the wrong destination':"ctx.mapId='GTD_AhtenCity'",
+        'a lost pause':'ctx.setupHeld=false',
+        'a lost host':'ctx.host=false',
+        'a malformed setup':"nextPreview.bytes='invalid'",
+        'a new input':'w.PendingBusy=true',
+        'native UI':'controller:tick(ctx,w,true,false)',
+    }.items()},
     'old Retry requires explicit confirmation even with zero active bots': '''
         seed(1);sc.saved=true;open();tick(21);assert(view.note:find('Retry') and sc.saved and loads==0)
         tick(31);assert(not sc.saved and loads==1)

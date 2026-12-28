@@ -16,8 +16,9 @@ local ACTIONS = {
     "reset_cooldowns", "fill_energy", "respawn_core", "switch_team",
     "run_bot_rule", "stop_bot_rules", "retry_setup",
     "open_strikers", "open_awakenings", "open_maps",
-    "open_bot_studio", "open_players", "open_train",
+    "open_bot_studio", "open_players", "open_train", "open_controls",
 }
+local CONTROLS = 14
 local HOST_ONLY = {
     respawn_core=true, run_bot_rule=true, stop_bot_rules=true, retry_setup=true,
     open_maps=true, open_bot_studio=true, open_train=true,
@@ -109,10 +110,11 @@ local function parse(raw)
         end
     end
     for i=1,4 do if not result[i] then return nil end end
-    -- Older profiles remain valid. Menu shortcuts never claim keys implicitly.
+    -- Preserve every saved chord, including an explicitly cleared HUD binding.
+    local needsControls = not result[CONTROLS]
     for i=5,#ACTIONS do result[i]=result[i] or {key="",mod=0} end
     for i=1,#ACTIONS do for j=i+1,#ACTIONS do if result[i].key~="" and result[i].key==result[j].key and result[i].mod==result[j].mod then return nil end end end
-    return result
+    return result,needsControls
 end
 local function encode(values)
     local out={"OSPlusPracticeHotkeys=2"}
@@ -190,6 +192,37 @@ local function nativeConflict(pc,k,context)
     for _,mapping in ipairs(contexts) do if valid(lib:IsKeyBoundToAnyActionBP(mapping,key(k))) then return true end end
     return false
 end
+-- F8 is a new default, never a fixed capture. Give an existing F8 owner
+-- priority on upgrades. No implicit fallback is written to the user's file.
+local function defaultControls(pc)
+    for _,name in ipairs({"F8","F9"}) do
+        local used=false
+        for _,b in ipairs(bindings)do if b.key==name and b.mod==0 then used=true end end
+        local ok,conflict=pcall(nativeConflict,pc,name)
+        if not used and (not ok or not conflict) then
+            bindings[CONTROLS]={key=name,mod=0}
+            return
+        end
+    end
+end
+-- Only the scalar generation and display string cross into the HUD. Resolve
+-- native conflicts on entry, binding changes and return from native settings.
+-- Every actual press separately checks the current native mapping.
+function M.playAccess(previous,revision,world,pc)
+    if not record or not record.configured or record.revision~=revision
+        or record.world~=world:GetAddress() or record.pc~=pc:GetAddress() then return end
+    local version=record.epoch..":"..counts.saved
+    if previous==version then return version,nil,counts.commands end
+    local b=bindings[CONTROLS]
+    local ok,used=pcall(nativeConflict,pc,b.key)
+    if not ok or used or b.key=="" or fixedChord(b.key,b.mod) then return version,"",counts.commands end
+    local display={}
+    for _,part in ipairs({{2,"Ctrl"},{1,"Shift"},{4,"Alt"},{8,"Cmd"}}) do
+        if (b.mod & part[1])~=0 then display[#display+1]=part[2] end
+    end
+    display[#display+1]=b.key
+    return version,table.concat(display,"+"),counts.commands
+end
 -- The UI-only picker receives no player input events. Publish the same two
 -- accepted chords once per visit or binding change to its focus-aware handler.
 function M.trialKeys(previous)
@@ -249,7 +282,12 @@ local function pressed(actor,k,epoch)
     handling=true
     local ok,problem=pcall(provider.request,action,again)
     handling=false
-    if not ok then report(problem) elseif (menuAction or action=="run_bot_rule" or action=="retry_setup") and problem==false then reject() else counts.dispatched=counts.dispatched+1 end
+    if not ok then report(problem)
+    elseif (menuAction or action=="run_bot_rule" or action=="retry_setup") and problem==false then reject()
+    else
+        counts.dispatched=counts.dispatched+1
+        if not menuAction then counts.commands=(counts.commands or 0)+1 end
+    end
 end
 local function loadClass(class)
     local cls=StaticFindObject(class)
@@ -498,10 +536,13 @@ function M.prepare()
     if not world or not pc then return false end
     preparationAttempted=true
     local ok,problem=pcall(function()
+        local useDefault=true
         if savedConfig~=nil then
-            local parsed=parse(savedConfig)
-            if parsed then bindings=parsed else report("Saved shortcut file is invalid; preserved without overwriting") end
+            local parsed,missing=parse(savedConfig)
+            if parsed then bindings,useDefault=parsed,missing
+            else report("Saved shortcut file is invalid; preserved without overwriting") end
         end
+        if useDefault then defaultControls(pc) end
         savedConfig=nil
         retainHelperClasses(world,pc)
         loadClass(NATIVE)

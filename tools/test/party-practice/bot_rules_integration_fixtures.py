@@ -34,6 +34,11 @@ ROUTES += section('function M.layoutPosition(', 'function M.layoutCheckpoint(')
 ROUTES += section('function M.setupAction(', 'function M.hotkeyContext()')
 ROUTES += section('function M.hotkeyContext()', 'function M.progressSetup()')
 ROUTES += section('function M.progressSetup()', 'local function checkUIRevision(')
+ROUTES += section('local function checkUIRevision(', 'function M.chooseCharacter(')
+ROUTES += section('local function botPose(', 'local function destinationFloor(')
+ROUTES += section('local function botRecipe(', 'local function botLayoutContext(')
+ROUTES += section('function M.captureBot(row)', 'local function captureLayoutRows(')
+ROUTES += section('function M.spawnLayoutBot(', 'function M.applyLayoutBot(')
 
 SETUP = r'''
 M={};state={revision=11};entry={stage='active',role='host'};party={key='host,guest'}
@@ -51,6 +56,7 @@ function loadAsset()end
 function gi()return {GetDefaultSkinDataForCharacter=function()return {}end}end
 function currentCatalog()return {}end
 package.loaded.practice_catalog={resolveCharacter=function(id)return {id=id}end}
+package.loaded.practice_presets={validateBot=function(row)return row.team and row.characterId end}
 PREPARES=0;RETIRES=0;ASSET_POLLS=0
 assetWarmup={begin=function()PREPARES=PREPARES+1;return {ready=true}end,
  poll=function(r)ASSET_POLLS=ASSET_POLLS+1;return r.ready end,
@@ -62,11 +68,11 @@ function detached(v)
  local out={};for k,value in pairs(v)do out[k]=detached(value)end;return out
 end
 CONTROL_PROGRESS=0;PUMPS=0;CONFIGURES={};COMMANDS={};FACTORY_COUNT=0;STOPS={}
-ROSTER={{token='bot1',isBot=true,ready=true,canEdit=true,name='Bot'},
+ROSTER={{token='bot1',isBot=true,ready=true,canEdit=true,name='Bot',characterId='Kai',team=2,level=3},
  {token='self',isBot=false,ready=true,canEdit=true,name='Host'}}
 PAWN={position={X=650,Y=350,Z=192},yaw=47,height=90,
  GetAddress=function()return 987 end,GetFullName=function()return 'Character bot1'end};GS={}
-PAWN.CapsuleComponent={GetScaledCapsuleRadius=function()return 65 end,
+PAWN.CapsuleComponent={GetOwner=function()return PAWN end,GetScaledCapsuleRadius=function()return 65 end,
  GetScaledCapsuleHalfHeight=function()return PAWN.height end}
 function PAWN:K2_GetActorLocation()return self.position end
 function PAWN:K2_GetActorRotation()return {Yaw=self.yaw}end
@@ -87,6 +93,11 @@ function adapter:removeBot(token,beforeRemoval)
 end
 function adapter:setLevel(token,level)COMMANDS[#COMMANDS+1]={kind='level',token=token,level=level};return {level=level}end
 function adapter:setBotAwakenings(token,ids)assert(#ids==0);return false end
+function adapter:botAwakeningIds(token)return {}end
+function adapter:validateBotAwakenings(ids)assert(#ids==0)end
+function checkedLayoutPlacement(row)return row.point end
+function botLayoutContext(revision)assert(revision==11 and SCENARIO_WAITING);return adapter,ROSTER end
+function M.validateBotLayout(rows,revision)assert(revision==11 and SCENARIO_WAITING and #rows>0)end
 function adapter:spawnBot(id,team,point)
  COMMANDS[#COMMANDS+1]={kind='spawnBot',id=id,team=team,point=point}
  self.spawn={id=100,token=nil,characterId=id};return self.spawn
@@ -160,6 +171,8 @@ savedSetup.factory={new=function(deps)
  function runtime:snapshot()return {canSave=true,canRetry=true,heldRetry=SCENARIO_HELD_RETRY,readyToStart=SCENARIO_WAITING,waiting=SCENARIO_WAITING,cleanupPending=SCENARIO_CLEANUP}end
  function runtime:save()SCENARIO_CALLS[#SCENARIO_CALLS+1]='save';return not SCENARIO_REJECT,'Save rejected'end
  function runtime:noteSetupEdit(kind,token)NOTE={kind=kind,token=token}end
+ function runtime:participantRemoved(token)REMOVED_FROM_SCENARIO=token end
+ function runtime:participantRecreated(old,new)REBOUND={old,new};return true end
  function runtime:retry(run)deps.beforeRetry();SCENARIO_RUN=run;SCENARIO_CALLS[#SCENARIO_CALLS+1]='retry';return not SCENARIO_REJECT,'Reset rejected'end
  function runtime:start()SCENARIO_CALLS[#SCENARIO_CALLS+1]='start';return not SCENARIO_REJECT,'Start rejected'end
  function runtime:edit()SCENARIO_CALLS[#SCENARIO_CALLS+1]='edit';SCENARIO_WAITING=true;return true end
@@ -172,6 +185,69 @@ end}
 '''
 
 CASES = {
+    'checkpoint_round_trip_removal_confirmation_and_second_retry_with_surviving_bot':r'''
+      local function noop()return true end
+      ROSTER[3]={token='bot2',isBot=true,ready=true,canEdit=true,name='Dubu',characterId='Dubu',team=2,level=3}
+      local function capture()
+        return {participants={{token='self'},{token='bot1',bot=true,botLayout=M.captureBot(ROSTER[1])},
+          {token='bot2',bot=true,botLayout=M.captureBot(ROSTER[3])}},core={present=true,velocity={x=0,y=0,z=0}}}
+      end
+      local function context()return {session=11,active=true,world='arena',party=party.key,role='host'}end
+      local rt=M.ensureBotRules()
+      function rt:validateStart()return true,true end
+      M.ensureScenario()
+      local c=SCENE_DOMAIN.new({context=context,capture=capture,captureRun=capture,validate=noop,
+        beginEdit=function()SCENARIO_WAITING=true;return true end,validateEdit=noop,
+        resume=function(fn)if fn then fn()end;SCENARIO_WAITING=false;return true end,
+        rebindBot=function(scene,old,new)
+          assert(old=='bot1' and new=='bot3')
+          scene.participants[2].token=new;return scene.participants[2]
+        end,
+        restore=function(scene)assert(scene.participants[2].token=='bot3');return true end,
+        startCore=noop,captureRules=M.captureScenarioRules,restoreRules=M.restoreScenarioRules,stopRules=noop})
+      savedSetup.runtime=c
+      for i=1,2 do local r=rule();r.steps={{kind='wait',seconds=i*.3}};M.botRuleAction(1,'bot'..i,r,11)end
+      c:edit();assert(c:start().saved);c:edit();c.retryHold=true
+      M.botRuleAction(8,'bot1',{},11);M.progressBotTransition()
+      assert(not M.scenarioAction('retry',11) and c:snapshot().retryPending)
+      assert(M.scenarioAction('confirmRetry',11) and entry.botSpawn)
+      SPAWN_TOKEN='bot3';ROSTER[1].token=SPAWN_TOKEN;M.progressBotTransition()
+      assert(c:snapshot().retryCount==1,LOG)
+      assert(entry.botRuleSettings.bot3.steps[1].seconds==.3 and entry.botRuleSettings.bot2.steps[1].seconds==.6)
+      assert(M.scenarioAction('retry',11) and c:snapshot().retryCount==2)
+    ''',
+    'undo_recovers_latest_accepted_bot_under_fresh_token_only_after_native_receipt':r'''
+      prepareBot();M.ensureScenario();SCENARIO_WAITING=true;entry.botNames={bot1='Guard'}
+      M.botRuleAction(8,'bot1',{},11);assert(not M.removalUndo(11));M.progressSetup()
+      local u=M.removalUndo(11);assert(u.name=='Guard' and u.enabled and u.token=='bot1')
+      assert(not M.removalUndo(10));failed(function()M.undoRemoval(11,'old')end)
+      SPAWN_TOKEN='fresh';ROSTER[1].token=SPAWN_TOKEN
+      assert(M.undoRemoval(11,'bot1'));failed(function()M.undoRemoval(11,'bot1')end)
+      assert(not REBOUND and not M.removalUndo(11).enabled)
+      M.progressSetup()
+      assert(REBOUND[1]=='bot1' and REBOUND[2]=='fresh' and not M.removalUndo(11))
+      assert(entry.botNames.fresh=='Guard' and entry.botRuleSettings.fresh and SCENARIO_WAITING)
+      assert(entry.lastCreatedBot=='fresh' and COMMANDS[#COMMANDS].p.x==650)
+    ''',
+    'retry_recreates_in_order_and_runs_only_after_both_receipts':r'''
+      local c=M.ensureScenario();SCENARIO_WAITING=true
+      local plan={{token='first',row={point={x=1,y=0,z=0},level=1,team=1,characterId='Kai'}},
+         {token='second',row={point={x=2,y=0,z=0},level=3,team=2,characterId='Dubu'}}}
+      function c:confirmRetry(run)return false,'restoreBots',plan end
+      function c:resumeBotRetry(actual)assert(plan==actual and SCENARIO_WAITING);RESUMED=true;return true end
+      assert(M.scenarioAction('confirmRetry',11) and entry.botSpawn.id=='Kai')
+      SPAWN_TOKEN='new1';M.progressBotTransition()
+      assert(not RESUMED and REBOUND[1]=='first' and REBOUND[2]=='new1' and entry.botSpawn.id=='Dubu')
+      SPAWN_TOKEN='new2';M.progressBotTransition()
+      assert(RESUMED and REBOUND[1]=='second' and REBOUND[2]=='new2' and not entry.botSpawn)
+    ''',
+    'undo_spawn_refusal_leaves_removal_available':r'''
+      M.ensureScenario();SCENARIO_WAITING=true
+      M.botRuleAction(8,'bot1',{},11);M.progressSetup()
+      assetWarmup.poll=function()error('Asset unavailable')end
+      M.undoRemoval(11,'bot1')
+      assert(not REBOUND and M.removalUndo(11).enabled and SCENARIO_WAITING)
+    ''',
     'retry_reports_slowest_step_and_final_manual_dispatch_separately':r'''
       local saved=M.ensureScenario();local ms=0
       os.clock=function()return ms/1000 end
@@ -864,26 +940,29 @@ CASES = {
     'range_rejects_fractional_or_invalid_milliseconds': "for _,v in ipairs({-1,10001,.5,math.huge})do local r=rule();r.reactionMs=v;failed(function()M.botRuleAction(1,'bot1',r,11)end)end;assert(#CONFIGURES==0)",
     'selected_bot_team_change_cancels_only_its_rule_before_team_notification': "M.botRuleAction(7,'bot1',{team=2},11);assert(COMMANDS[1].kind=='stop' and COMMANDS[2].kind=='botTeam' and COMMANDS[2].team==2)",
     'selected_bot_removal_retires_helper_then_waits_for_native_cleanup_before_clearing_settings': r'''
-      entry.botRuleSettings={bot1={}};entry.botRulePoints={bot1={}};entry.botNames={bot1='Defender'}
+      entry.botRuleSettings={bot1=rule()};entry.botRulePoints={bot1={}};entry.botNames={bot1='Defender'}
       M.ensureScenario();SCENARIO_WAITING=true;REMOVAL_WAIT=true
       M.botRuleAction(8,'bot1',{},11)
       assert(COMMANDS[1].kind=='retireBot' and COMMANDS[2].kind=='removeBot')
       assert(entry.botRuleSettings.bot1 and entry.botRulePoints.bot1 and entry.botRemoval)
       assert(not SCENARIO_WAITING and SCENARIO_CALLS[1]=='suspend')
       M.progressSetup();assert(not SCENARIO_WAITING and entry.botRemoval and entry.botNames.bot1=='Defender')
+      assert(not REMOVED_FROM_SCENARIO)
       failed(function()M.botRuleAction(8,'bot1',{},11)end)
       failed(function()M.chooseBotCharacter('bot1','Dubu',11)end)
       failed(function()M.scenarioAction('save',11)end)
       failed(function()M.scenarioAction('start',11)end)
       assert(M.hotkeyContext()==nil)
       REMOVAL_WAIT=false;M.progressSetup()
+      assert(REMOVED_FROM_SCENARIO=='bot1')
       assert(entry.botRemoval==nil and entry.botRuleSettings.bot1==nil and entry.botRulePoints.bot1==nil)
       assert(entry.botNames.bot1==nil and SCENARIO_WAITING and SCENARIO_CALLS[2]=='edit')
     ''',
     'failed_bot_removal_keeps_authored_settings_and_restores_owned_pause': r'''
-      entry.botRuleSettings={bot1={}};entry.botNames={bot1='Defender'}
+      entry.botRuleSettings={bot1=rule()};entry.botNames={bot1='Defender'}
       M.ensureScenario();SCENARIO_WAITING=true
       M.botRuleAction(8,'bot1',{},11);REMOVAL_FAIL=true;M.progressSetup()
+      assert(not REMOVED_FROM_SCENARIO and not M.removalUndo(11))
       assert(entry.botRuleSettings.bot1 and entry.botNames.bot1=='Defender' and SCENARIO_WAITING)
       assert(entry.botSetupStatus:find('removal failed',1,true) and entry.botRemoval==nil)
     ''',

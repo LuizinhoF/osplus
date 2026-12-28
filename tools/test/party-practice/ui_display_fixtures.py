@@ -135,6 +135,15 @@ end
 '''
 
 CASES = {
+    'passive queue hint shares the native status without duplicating its banner or rereading modes': '''
+      STATUS.state=2;STATUS.queue=ROWS[2].id;STATUS.elapsed=65;STATUS.nativeBanner=true;refresh()
+      assert(not STATE.playQueue and COUNTS.catalog==1)
+      STATUS.nativeBanner=false;refresh()
+      assert(STATE.playQueue=='01:05 · Searching: Ranked' and COUNTS.catalog==1)
+      STATUS.elapsed=67.2;refresh();assert(STATE.playQueue=='01:07 · Searching: Ranked')
+      STATUS.handoff=true;refresh();assert(STATE.playQueue=='Match found')
+      STATUS.handoff=false;STATUS.state=1;refresh();assert(not STATE.playQueue)
+    ''',
     'the attached role strip precedes all modes and keeps authored buttons across a second mount': r'''
       rolePage();layout();refresh()
       local view=W.QueueScroll.children;local strip=view[1]
@@ -248,6 +257,32 @@ CASES = {
       STATUS.busy=false;refresh();assert(W.IsOpen)
       action();refresh();STATUS.busy=false;STATUS.error='request_timeout';refresh()
       assert(W.IsOpen and COUNTS.close==0 and W.message:find('did not complete'))
+    ''',
+    'confirmed queue remains visible after an error and late success never closes a fresh visit': r'''
+      W.IsOpen=true;W.ActiveKind=5;action();refresh()
+      STATUS.busy=false;STATUS.error='request_timeout';refresh();assert(W.IsOpen)
+      W.IsOpen=false;refresh();W.IsOpen=true;STATUS.state=2;STATUS.queue=ROWS[2].id;refresh()
+      assert(W.message:find('Searching: Ranked',1,true) and W.message:find('did not complete'))
+      STATUS.error=nil;STATUS.queue=ROWS[1].id;refresh()
+      assert(W.message=='Searching: Normal' and W.QueueCanCancel and W.IsOpen and COUNTS.close==0)
+      assert(COUNTS.request==1 and COUNTS.cancel==0)
+    ''',
+    'failed switch after confirmed stop says there is no active search in both languages': r'''
+      rolePage();STATUS.error='replacement_unavailable';STATUS.replacement_stopped=true;refresh()
+      assert(W.message=='Previous search stopped. Choose a mode to search again.')
+      assert(W.IsOpen and W.queueEnabled and not W.QueueCanCancel and W.rows[1][4])
+      STATE.language='pt-BR';refresh()
+      assert(W.message=='Busca anterior cancelada. Escolha um modo para buscar de novo.')
+      STATUS.state=2;STATUS.queue=ROWS[1].id;refresh()
+      assert(W.message:find('Buscando: Normal',1,true) and W.QueueCanCancel)
+    ''',
+    'syncing leader gets no guest instructions or stale cancel action': r'''
+      rolePage();STATUS.can_control=false;STATUS.can_role=false;STATUS.recovering=true;STATUS.busy=true
+      STATUS.state=2;STATUS.queue=ROWS[1].id;refresh();W.QueuePendingAction=2;refresh()
+      assert(W.message=='Checking queue…' and W.QueueBusy and not W.QueueCanCancel and not W.queueEnabled)
+      STATE.language='pt-BR';refresh();assert(W.message=='Verificando fila…' and COUNTS.cancel==0)
+      STATUS.recovering=false;STATUS.busy=false;STATUS.can_control=true;refresh()
+      assert(W.queueEnabled and W.QueueCanCancel and W.message:find('Buscando: Normal',1,true))
     ''',
     'on entering from Home read queue name once and never publish hidden rows': r'''
       STATUS.state=2;STATUS.queue=ROWS[1].id;ROWS[1].equipped=true

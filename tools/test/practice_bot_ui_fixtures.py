@@ -36,8 +36,111 @@ p={botRuleSnapshot=function(token)assert(token==snapshot.token);snapshots=snapsh
 adapter=M.new(p);adapter:select('bot1');blocked=false;pt=false
 function tick()adapter:tick(ctx,w,blocked,pt)end
 function action(kind)w.BotPendingAction=kind;tick()end
+function removableBot()
+ ctx.host=true;ctx.setupHeld=true;w.SessionRevision=ctx.revision;snapshot.canRemove=true
+ function w:OSPlus_SetStudioRemoval(open,prompt) self.StudioRemoving=open;self.prompt=prompt end
+ tick()
+end
+function undoWidget()
+ ctx.host=true;ctx.setupHeld=true;w.SessionRevision=ctx.revision;snapshot.canRemove=true
+ undoPublications=0;undoRequests={}
+ function w:OSPlus_SetStudioUndoRemoval(token,name,enabled)
+  undoPublications=undoPublications+1
+  self.undo={token=token,name=name,enabled=enabled}
+ end
+ p.removalUndo=function(revision) assert(revision==ctx.revision);return removed end
+ p.undoRemoval=function(revision,token)
+  assert(removed and removed.enabled and removed.token==token and revision==ctx.revision)
+  if refuseUndo then return false end
+  undoRequests[#undoRequests+1]=token
+  return true
+ end
+ tick()
+end
 '''
 CASES = {
+    'X removes immediately once and Undo restores the only bot from an empty inspector': r'''
+       undoWidget();assert(w.undo.token=='' and not w.undo.enabled)
+       action(8);action(8);assert(#requests==1 and requests[1].action==8 and requests[1].token=='bot1')
+       assert(adapter.operation.kind==8 and not adapter.token and w.pending=='Removing bot…')
+       removed={token='bot1',name='Kai',enabled=true}
+       adapter.operation=nil;failSnapshot=true;tick()
+       assert(w.undo.enabled and w.undo.token=='bot1' and w.undo.name=='Kai')
+       for i=1,50 do tick()end;assert(undoPublications==2)
+       action(14);action(14);assert(#undoRequests==1 and undoRequests[1]=='bot1')
+       assert(adapter.operation.kind==14 and w.pending=='Restoring bot…' and not w.undo.enabled and w.IsOpen)
+       adapter.operation=nil;removed=nil;tick();assert(w.undo.token=='' and not w.undo.enabled)
+    ''',
+    'Undo targets the latest removed bot independently of the active selection': r'''
+       removed={token='bot2',name='Kai',enabled=true};pt=true;undoWidget()
+       action(14);assert(#requests==0 and #undoRequests==0 and adapter.token=='bot1')
+       w.BotPendingToken='bot2';action(14)
+       assert(#undoRequests==1 and undoRequests[1]=='bot2' and w.pending=='Restaurando bot…')
+       assert(adapter.operation.token=='bot1' and not adapter.token)
+    ''',
+    'X checks current generation, token, readiness and host before applying a removal': r'''
+       undoWidget();generation=2;action(8);tick()
+       snapshot.canRemove=false;action(8);snapshot.canRemove=true;tick()
+       w.BotPendingToken='bot2';action(8);w.BotPendingToken='bot1'
+       ctx.host=false;action(8);ctx.host=true;ctx.setupHeld=false;action(8);ctx.setupHeld=true
+       blocked=true;action(8);blocked=false;w.StudioRetryConfirm=true;action(8)
+       assert(not adapter.operation and adapter.token=='bot1' and #requests==0)
+    ''',
+    'second click immediately after removal cannot delete the next bot under the pointer': r'''
+       local now=1;os.clock=function()return now end
+       undoWidget();action(8);adapter.operation=nil
+       snapshot.token='bot2';w.BotPendingToken='bot2';adapter:select('bot2');tick()
+       now=1.1;action(8);assert(#requests==1)
+       now=1.35;action(8);assert(#requests==2 and requests[2].token=='bot2')
+    ''',
+    'Undo needs the same displayed edit, ready host, idle page and current revision': r'''
+       undoWidget();removed={token='bot1',name='Kai',enabled=true}
+       action(14);assert(#undoRequests==0)
+       removed.token='later';action(14);w.BotPendingToken='later'
+       w.BotPendingRevision=2;action(14);w.BotPendingRevision=4
+       removed.enabled=false;action(14);assert(not w.undo.enabled)
+       removed.enabled=true;tick();w.BotPlacing=true;action(14);w.BotPlacing=false
+       for _,field in ipairs({'host','setupHeld','ready','canManageShared'})do
+          tick();ctx[field]=false;action(14);ctx[field]=true
+       end
+       tick();w.SetupPendingAction=2;action(14);w.SetupPendingAction=0
+       tick();blocked=true;action(14);blocked=false;tick()
+       w.ActiveKind=3;action(14);assert(w.undo.token=='')
+       w.ActiveKind=6;action(14);removed=nil;action(14)
+       assert(#undoRequests==0 and #requests==0 and not adapter.operation)
+    ''',
+    'refused undo leaves the current bot and undo available without a sequence error': r'''
+       removed={token='bot2',name='Kai',enabled=true};undoWidget()
+       refuseUndo=true;w.BotPendingToken='bot2';action(14)
+       assert(not adapter.operation and adapter.token=='bot1' and not adapter.sequenceError)
+       assert(w.message=='Could not restore the bot.' and w.undo.enabled)
+       refuseUndo=false;action(14);assert(#undoRequests==1 and adapter.operation.kind==14)
+    ''',
+    'older widget X confirms the named bot and consumes confirmation once': r'''
+       removableBot();action(8);assert(#requests==0)
+       action(14);assert(w.StudioRemoving and w.prompt=='Remove Training bot?' and #requests==0)
+       action(15);action(8);assert(not w.StudioRemoving and #requests==0)
+       action(14);tick();action(8);action(8)
+       assert(not w.StudioRemoving and #requests==1 and requests[1].action==8 and requests[1].token=='bot1')
+       assert(adapter.operation and not adapter.token and w.pending=='Removing bot…')
+    ''',
+    'older widget changes to editor, roster or capability retire confirmation': r'''
+       pt=true;removableBot();action(14);assert(w.prompt=='Remover Training bot?')
+       w.ActiveKind=3;tick();w.ActiveKind=6;tick();action(8);assert(not w.StudioRemoving and #requests==0)
+       action(14);generation=generation+1;action(8);assert(not w.StudioRemoving and #requests==0)
+       tick();action(14);assert(w.StudioRemoving);snapshot.canRemove=false;action(8)
+       assert(not w.StudioRemoving and #requests==0);tick();action(14);assert(not w.StudioRemoving)
+       snapshot.canRemove=true;tick();action(14);assert(w.StudioRemoving)
+       snapshot.token='bot2';w.BotPendingToken='bot2';adapter:select('bot2');action(8)
+       assert(not w.StudioRemoving and #requests==0)
+    ''',
+    'older widget removal requires a paused host and the current native prompt': r'''
+       removableBot();ctx.setupHeld=false;tick();action(14);assert(not w.StudioRemoving)
+       ctx.setupHeld=true;ctx.host=false;tick();action(14);assert(not w.StudioRemoving)
+       ctx.host=true;tick();action(14);assert(w.StudioRemoving)
+       w.StudioRemoving=false;action(8);assert(not adapter.removal and #requests==0)
+       action(14);w.SetupPendingAction=2;action(8);assert(not w.StudioRemoving and #requests==0)
+    ''',
     'reactive and overlapping movement status is localized for the HUD': r'''
        for _,key in ipairs({'Watching for the Core','Waiting for the next Core','Core left before reaction','Return accepted','Return blocked'})do
            assert(M.status(key,false)==key and M.status(key,true) and M.status(key,true)~=key)

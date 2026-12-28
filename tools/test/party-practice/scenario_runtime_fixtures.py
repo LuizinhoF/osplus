@@ -203,6 +203,7 @@ local function copy(v)
 end
 function make()
  return MODULE.new({beforeRetry=BEFORE_RETRY,retryFrame=RETRY_FRAME,terrainReady=TERRAIN_READY,
+ captureBot=CAPTURE_BOT,
  armRetryRules=ARM_RETRY,retryPhase=PHASE,context=function()
    if CONTEXT_CALLS then CONTEXT_CALLS=CONTEXT_CALLS+1 end
    return WORLD,PC,GM,GS,ROLE,REV
@@ -226,6 +227,25 @@ function make()
   RULES=copy(specs);RULE_ARMS[#RULE_ARMS+1]=arm;RULE_COPIES[#RULE_COPIES+1]=specs;return true,42
  end,
  startManualRules=function()assert(not PAUSED);MANUAL_STARTS=MANUAL_STARTS+1;return true end})
+end
+function removableBot(create)
+ BOT.progression=478;BOT.EquippedTrainings=array({asset('alpha'),asset('beta')})
+ local layout={characterId='Kai',team=2,level=4,point={x=500,y=20,z=0},yaw=30,awakenings={'alpha','beta'}}
+ CAPTURE_BOT=function(row)assert(row.isBot and row.token=='bot');return layout end
+ local c,pump=(create or make)();c:edit();c:start();c:edit()
+ layout.point.x=900;layout.awakenings[1]='later'
+ return c,pump
+end
+function removeBot(c)
+ c:suspendEdit();GS.PlayerArray=array({HOST});c:participantRemoved('bot','Kai');c:edit()
+end
+function recreateBot()
+ local ps=makeParticipant('fresh',true,-670)
+ ps.ChosenCharacterData=asset('bot_character');ps.pawn.skin=asset('bot_skin')
+ ps.pawn.rotation=rot(-120);ps.AttributeSet.Energy.CurrentValue=20
+ ps.EquippedTrainings=array({asset('beta'),asset('alpha')})
+ GS.PlayerArray[#GS.PlayerArray+1]=ps
+ return ps
 end
 function staged(slow)
  local frame,time,cpu=1,0,0
@@ -334,12 +354,84 @@ CASES = {
         assert(passes>=8 and not PAUSED and MANUAL_STARTS==n and c:snapshot().retryCount==n)
       end
     ''',
-    'held_retries_keep_existing_manual_start_path': r'''
-      local c,pump=staged();c:save()
-      local s=c:retry(false)
-      assert(PAUSED and s.heldRetry and s.canStart and not s.busy and not s.retrying)
-      assert(not pump() and PAUSED and MANUAL_STARTS==0)
-      c:start();assert(not PAUSED and MANUAL_STARTS==1)
+    'held_retries_wait_for_the_field_then_remain_editable_until_explicit_start': r'''
+      RULES={{bot_token='bot',trigger_kind='manual'}}
+      ARM_RETRY=function()error('a held Retry must not arm prepared rules')end
+      local c,pump=staged();CORE.CharacterMovement.Velocity=vec(321,0,0)
+      c:edit();c:configure('retryMode',true);c:save()
+      local s=c:retry()
+      assert(PAUSED and s.busy and s.retrying and not s.heldRetry and not s.canStart and not s.canEdit)
+      assert(not c:progressRetry() and #CALLS==0)
+      fail(function()c:start()end,'already running')
+      assert(not pump() and PAUSED and CORE.CharacterMovement.Velocity.X==0)
+      LOADING=true;assert(not pump() and not pump() and #RULE_ARMS==0)
+      LOADING=false;assert(not pump() and not c:snapshot().canStart)
+      for i=1,3 do if pump()then break end end
+      s=c:snapshot()
+      assert(s.heldRetry and s.canStart and s.canEdit and s.retryHold and not s.busy and not s.retrying)
+      assert(s.retryCount==1 and s.restoreGeneration==1 and #RULE_ARMS==1 and not RULE_ARMS[1])
+      assert(not pump() and PAUSED and PAUSE_EVENTS=='+' and MANUAL_STARTS==0 and CORE.CharacterMovement.Velocity.X==0)
+      BOT.pawn.location.X=330;c:noteSetupEdit('position','bot')
+      c:configure('retryMode',false);c:start()
+      assert(not PAUSED and PAUSE_EVENTS=='+-' and MANUAL_STARTS==1 and #RULE_ARMS==2 and RULE_ARMS[2])
+      assert(BOT.pawn.location.X==330 and CORE.CharacterMovement.Velocity.X==321)
+    ''',
+    'held_retry_waits_for_bot_animation_and_rechecks_it_on_start': r'''
+      local mesh=object('mesh');local anim=object('anim');local asset=object('meshAsset')
+      BOT.pawn.Mesh=mesh
+      function mesh:GetSkeletalMeshAsset()return asset end
+      function mesh:GetAnimInstance()return anim end
+      ON_RESPAWN=function(token)if token=='bot'then anim.alive=false end end
+      RULES={{bot_token='bot',trigger_kind='manual'}}
+      local c,pump=staged(true);c:save();c:retry(false)
+      for i=1,22 do assert(not pump() and not c:snapshot().canStart and MANUAL_STARTS==0)end
+      assert(not valid(anim) and PAUSED and c.retrying and #RULE_ARMS==0)
+      fail(function()c:start()end,'already running')
+      anim.alive=true;assert(not pump());anim.alive=false;assert(not pump())
+      anim.alive=true;assert(not pump() and pump() and PAUSED and c:snapshot().canStart)
+      assert(#RULE_ARMS==1 and not RULE_ARMS[1] and MANUAL_STARTS==0)
+      anim.alive=false;assert(not c:snapshot(true).canStart)
+      fail(function()c:start()end,'Wait for all participants to respawn')
+      assert(PAUSED and c:snapshot().heldRetry and c:snapshot().canEdit and #RULE_ARMS==1 and MANUAL_STARTS==0)
+      anim.alive=true;c:start()
+      assert(not PAUSED and MANUAL_STARTS==1 and RULE_ARMS[2])
+    ''',
+    'held_retry_does_not_require_an_animation_absent_at_capture': r'''
+      local mesh=object('mesh');local asset=object('meshAsset')
+      BOT.pawn.Mesh=mesh
+      function mesh:GetSkeletalMeshAsset()return asset end
+      function mesh:GetAnimInstance()return nil end
+      local c,pump=staged();c:save();c:retry(false)
+      assert(not pump() and not pump() and pump() and PAUSED and c:snapshot().canStart)
+      c:start();assert(MANUAL_STARTS==1 and not PAUSED)
+    ''',
+    'held_retry_timeout_releases_without_restoring_rules': r'''
+      local c,pump=staged();c:save();c:retry(false);pump();LOADING=true
+      fail(function()pump(11)end,'timed out')
+      local s=c:snapshot()
+      assert(not PAUSED and not s.busy and not s.retrying and not s.heldRetry and not s.canStart and not pump())
+      assert(s.retryCount==0 and s.restoreGeneration==0 and MANUAL_STARTS==0 and #RULE_ARMS==0)
+    ''',
+    'confirm_discard_checks_retry_mode_before_staging_a_paused_restore': r'''
+      local c,pump=staged();c:edit();c:save()
+      BOT.pawn.location.X=300;c:noteSetupEdit('position','bot')
+      assert(not c:retry() and c:snapshot().retryPending and not pump())
+      c:configure('retryMode',true)
+      assert(not c:confirmRetry() and c:snapshot().retryPending and not pump())
+      assert(BOT.pawn.location.X==300 and #CALLS==0)
+      local s=c:confirmRetry()
+      assert(s.busy and s.retrying and not s.retryPending and not s.canStart and PAUSED)
+      assert(not pump() and not pump() and pump() and BOT.pawn.location.X==500)
+      assert(c:snapshot().heldRetry and c:snapshot().canEdit and not RULE_ARMS[1] and MANUAL_STARTS==0)
+      c:configure('retryMode',false)
+      assert(c:retry().retrying and not pump() and not pump() and pump())
+      assert(not PAUSED and MANUAL_STARTS==1 and RULE_ARMS[2] and c:snapshot().retryCount==2)
+    ''',
+    'travel_cancels_held_retry_mid_respawn_without_late_work': r'''
+      local c,pump=staged(true);c:save();c:retry(false)
+      for i=1,4 do assert(not pump() and PAUSED)end
+      local n=#CALLS;assert(c:stop('match found'))
+      assert(not pump() and not PAUSED and #CALLS==n and not c:snapshot().canStart and MANUAL_STARTS==0 and #RULE_ARMS==0)
     ''',
     'retry_timeout_releases_owned_pause_without_launching': r'''
       local c,pump=staged();c:save();c:retry();pump();LOADING=true
@@ -357,7 +449,8 @@ CASES = {
       local prepared=GS.CurrentRock
       assert(prepared.CharacterMovement.Velocity.X==0 and BOT.progression==400)
       assert(not pump() and pump() and not PAUSED and GS.CurrentRock==prepared)
-      c:retry(false);assert(PAUSED and not valid(GS.CurrentRock))
+      c:retry(false);assert(not pump() and not pump() and pump() and PAUSED and not valid(GS.CurrentRock))
+      c:start();assert(not PAUSED and valid(GS.CurrentRock) and MANUAL_STARTS==2)
     ''',
     'synchronous_cancellation_during_deferred_rule_arm_stops_before_release': r'''
       local c,pump=staged();c:save();c:retry();pump();pump()
@@ -781,6 +874,70 @@ CASES = {
       CORE.location.X=456;c:retry(false);assert(PAUSED and CORE.location.X==123)
       NEEDS_CORE=false;c:start();assert(c:snapshot().retryFromRun)
       c:retry(false);assert(PAUSED and valid(GS.CurrentRock) and CORE.location.X==123)
+    ''',
+    'retry_recreates_missing_bot_and_keeps_original_run_state': r'''
+      local c=removableBot()
+      BOT.progression=800;c:noteSetupEdit('level','bot',800)
+      BOT.pawn.location.X=-670;c:noteSetupEdit('position','bot')
+      removeBot(c);local writes=#CALLS
+      local ok,why=c:retry(false);assert(not ok and why=='confirmRetry' and #CALLS==writes)
+      local ok,why,plan=c:confirmRetry(false);assert(not ok and why=='restoreBots' and #CALLS==writes)
+      assert(#plan==1 and plan[1].token=='bot' and plan[1].row.point.x==500 and plan[1].row.awakenings[1]=='alpha')
+      c:suspendEdit();local fresh=recreateBot()
+      assert(c:participantRecreated('bot','fresh',plan));c:edit();assert(c:resumeBotRetry(plan))
+      assert(PAUSED and c:snapshot().retryCount==1 and c:snapshot().participantCount==2)
+      assert(fresh.pawn.location.X==500 and fresh.pawn.rotation.Yaw==30 and fresh.progression==478)
+      assert(fresh.AttributeSet.Energy.CurrentValue==55 and fresh.cooldownsCleared and not BOT.cooldownsCleared)
+      fresh.pawn.location.X=123;assert(c:retry(false));assert(fresh.pawn.location.X==500)
+    ''',
+    'play_after_recreation_arms_only_the_new_bot_after_native_readiness': r'''
+      RULES={{bot_token='bot',trigger_kind='manual',steps={{kind='wait',seconds=.3}}}}
+      local armed=0
+      ARM_RETRY=function(specs,generation)
+       assert(PAUSED and generation==42 and specs[1].bot_token=='fresh' and specs[1].steps[1].seconds==.3)
+       armed=armed+1;return true
+      end
+      local c,pump=removableBot(staged);removeBot(c);RULES={}
+      assert(not c:retry(true));local _,_,plan=c:confirmRetry(true)
+      c:suspendEdit();local fresh=recreateBot()
+      assert(c:participantRecreated('bot','fresh',plan));c:edit()
+      local prior=MANUAL_STARTS;assert(c:resumeBotRetry(plan).retrying)
+      LOADING=true;assert(not pump() and not pump() and armed==0 and MANUAL_STARTS==prior)
+      LOADING=false
+      for i=1,16 do if pump()then break end end
+      assert(armed==1 and MANUAL_STARTS==prior+1 and not PAUSED and fresh.pawn.location.X==500)
+    ''',
+    'undo_keeps_prior_edits_and_reverting_them_uses_the_recreated_controller': r'''
+      local c=removableBot()
+      BOT.progression=800;c:noteSetupEdit('level','bot',800)
+      BOT.pawn.location.X=-670;c:noteSetupEdit('position','bot')
+      removeBot(c);assert(not c:retry(false));local _,_,abandoned=c:confirmRetry(false)
+      c:suspendEdit();local fresh=recreateBot();fresh.progression=800
+      assert(c:participantRecreated('bot','fresh'));c:edit()
+      fail(function()c:resumeBotRetry(abandoned)end,'expired')
+      assert(not c:retry(false) and c:snapshot().retryChanges.count==2);c:cancelRetry()
+      fresh.progression=478;c:noteSetupEdit('level','fresh',478)
+      assert(not c:retry(false) and c:snapshot().retryChanges.count==1);c:cancelRetry()
+      fresh.pawn.location.X=500;c:noteSetupEdit('position','fresh')
+      assert(c:retry(false) and PAUSED and c:snapshot().retryCount==1)
+    ''',
+    'rebind_refuses_existing_actors_incompatible_bots_and_lost_ownership_before_writes': r'''
+      local c=removableBot();removeBot(c);c:suspendEdit()
+      local fresh=recreateBot();local writes=#CALLS
+      local function bind()return c:participantRecreated('bot','fresh')end
+      GS.PlayerArray[3]=BOT;fail(bind,'still present');GS.PlayerArray[3]=nil
+      fail(function()c:participantRecreated('bot','self')end)
+      fresh.bot=false;fail(bind);fresh.bot=true
+      fresh.AssignedTeam=1;fail(bind);fresh.AssignedTeam=2
+      fresh.pawn.skin=asset('other_skin');fail(bind);fresh.pawn.skin=asset('bot_skin')
+      fresh.ChosenCharacterData=asset('other_character');fail(bind);fresh.ChosenCharacterData=asset('bot_character')
+      fresh.EquippedTrainings[1]=asset('other');fail(bind,'Awakenings changed');fresh.EquippedTrainings[1]=asset('beta')
+      fresh.bUseTutorialGlobalEnergyOverride=true;fail(bind);fresh.bUseTutorialGlobalEnergyOverride=false
+      fresh.levelCap=400;fail(bind,'Level limits changed');fresh.levelCap=1000
+      fresh.owner.PlayerState=HOST;fail(bind,'ownership changed');fresh.owner.PlayerState=fresh
+      fresh.pawn.HasAuthority=function()return false end;fail(bind,'ownership changed')
+      fresh.pawn.HasAuthority=function()return true end
+      assert(bind() and #CALLS==writes)
     ''',
     'removing_added_bot_cannot_reactivate_old_checkpoint': r'''
       local c=make();c:save();c:edit()

@@ -23,9 +23,14 @@ WINEDLLOVERRIDES="dwmapi=n,b" %command%
 Choose **Free Practice** at Home, including while queued. In **Find match**,
 pick **Goalie**, **Forward** or **Flex** and choose a mode to start a real
 search. Open the queue badge to cancel. The original **Practice** mode remains
-available. For a first drill, open **Set up → Drills → Read the angle**,
-place an opponent, press **Start** and pass them the Core. **Retry** repeats
-the setup. Open **Saved setups** to keep a lineup or preview a shared code.
+available. Press **F8** to show the controls. If F8 is taken, check **F9**
+or **Esc → Controls → Practice controls**. While the controls are hidden,
+clicks pass through to the arena.
+
+For a first drill, open **Set up → Drills → Read the angle**, place an
+opponent, press **Start** and pass them the Core. **Retry** repeats the
+setup. Use **Save** in the editor to keep a lineup or **Set up → Saved**
+to load a setup or preview a shared code.
 
 See [what changed in 0.5.2](docs/releases/0.5.2-patch-notes.md) and the
 [Free Practice introduction](docs/releases/0.5.0-patch-notes.md) for the experimental two-player mode.

@@ -85,7 +85,7 @@ function enableStudio()
  function w:OSPlus_DescribeStudioBot(index,team,level,name)
   local row=assert(self.studioRows[index]);row.shortName=name;row.team=team;row.level=level
  end
- function w:OSPlus_SetStudioPending(message)self.pending=message end
+ function w:OSPlus_SetStudioPending(message)self.pending=message;self.StudioWaiting=message~='' end
  function w:OSPlus_SetStudioBotDetails(token,character,team,level,minimum,maximum,data,editable)
   studioDetails=studioDetails+1;self.studioDetail=token~='' and {token=token,character=character,team=team,level=level,minimum=minimum,maximum=maximum,data=data,editable=editable} or nil
  end
@@ -185,6 +185,7 @@ function integration(realBotUI,realSelection)
  end
  function pending()return up(CONSUME,'pending')end
  if realBotUI then
+  menuBusy=up(CONSUME,'menuBusy')
   local juliette={InGameName='Juliette'}
   function StaticFindObject(path)assert(path=='JuliettePath');return juliette end
   up(CONSUME,'valid',function(asset)return asset==juliette end)
@@ -358,6 +359,18 @@ end
 '''
 
 CASES = {
+    'retry preview names the edited bot and refreshes only for new prompts or language':r'''
+        function w:OSPlus_SetRetrySummary(text)self.summary=text end
+        function w:OSPlus_SetRetryPending(value)self.confirm=value end
+        snapshot.roster[2].characterName='Kai'
+        local s={generation=3,retryChanges={count=3,{token='bot1',kind='wait',now=450,restored=300},{token='self',kind='position'}}}
+        adapter:showRetry(w,false,6,s);adapter:showRetry(w,false,6,s)
+        assert(w.confirm and snapshots==1 and w.summary=='Discard changes?  (+1)\nKai · Wait 450 to 300 ms\nYou · Position')
+        adapter:showRetry(w,true,6,s);assert(w.summary:find('Kai · Espera 450 para 300 ms') and w.summary:find('Você · Posição'))
+        s.generation=4;failSnapshot=true;adapter:showRetry(w,true,6,s)
+        assert(w.confirm and w.summary=='')
+        adapter:showRetry(w,true,nil);assert(not w.confirm)
+    ''',
     'library Back unwinds confirmation then detail then original bot editor': """
       enableStudio();personal(3);backControls();action(7,'bot1');assert(w.ActiveKind==6)
       local levels=2;local calls=0;local forwarded={}
@@ -600,11 +613,51 @@ CASES = {
        assert(w.IsOpen and w.ActiveKind==7 and not scenario.paused and not adapter:spawnSelection())
        assert(not selectedUI.spawn and #requests==0 and #edits==0)
     """,
-    'template awaits publication if the inspector closes before the bot is ready': r'''
-       drillFlow();delayedSpawn(1);w.IsOpen=false;pump();resumeSetup();finishSpawn()
-       assert(selectedUI.operation and #edits==0)
-       w:OSPlus_Open(6);pump()
-       assert(#edits==1 and recipes.new.trigger==3 and w.recipeToken=='new' and #scenarioRequests==1)
+    'closing the inspector finishes a delayed drill before field Start without reopening': r'''
+       drillFlow();delayedSpawn(1);w:OSPlus_Close(true);pump()
+       local rendered,sampled=studioBegins,snapshots
+       for i=1,10 do pump()end
+       assert(w.StudioWaiting and menuBusy(w) and selectedUI.operation and snapshots==sampled)
+       resumeSetup();finishSpawn()
+       assert(not w.IsOpen and not menuBusy(w) and not selectedUI.operation and studioBegins==rendered)
+       assert(#edits==1 and recipes.new.ai==1 and w.overlay[4] and not w.overlay[7])
+       onScenario=function(kind)assert(kind=='start' and recipes.new.ai==1);pause(false)end
+       overlay(2);assert(#scenarioRequests==2 and not scenario.paused and #logs==0)
+    ''',
+    **{f'a stale field {name} cannot overtake the delayed drill': f'actionId={actionId};'+r'''
+       drillFlow();delayedSpawn(2);w:OSPlus_Close(true);pump();resumeSetup()
+       w.OverlayPendingAction=actionId;w.OverlayPendingRevision=ctx.revision
+       finishSpawn();pump()
+       assert(not w.IsOpen and not menuBusy(w) and #scenarioRequests==1 and scenario.paused)
+       assert(not selectedUI.operation and #edits==1 and recipes.new.ai==2 and #logs==0)
+    ''' for name,actionId in [('Start',2),('Retry',3)]},
+    'a hidden drill survives native input interruption and reopens with one editable recipe': r'''
+       drillFlow();delayedSpawn(3);blocked=true;w:OSPlus_Close(true);pump();resumeSetup();finishSpawn()
+       assert(#edits==0 and w.StudioWaiting)
+       blocked=false;pump();pump()
+       assert(not w.IsOpen and not w.StudioWaiting and #edits==1 and recipes.new.trigger==2)
+       w:OSPlus_Open(6);pump();pump()
+       assert(#edits==1 and w.recipeToken=='new' and #scenarioRequests==1 and w.editor[7])
+       undo();assert(not recipes.new and #edits==2 and edits[2]==12)
+    ''',
+    'a rejected hidden drill reports its reason on the field until the next interaction': r'''
+       drillFlow();delayedSpawn(3);w:OSPlus_Close(true);pump();resumeSetup();rejectRecipe=true;finishSpawn()
+       for i=1,4 do pump()end
+       assert(not selectedUI.operation and not w.StudioWaiting and not w.IsOpen and not recipes.new)
+       assert(#edits==1 and #logs==1 and w.overlay[10]:find('single press'))
+       w:OSPlus_Open(6);pump();assert(w.recipeToken=='new' and not w.overlay[10]:find('single press') and #edits==1)
+    ''',
+    'a closed drill never applies after travel': r'''
+       drillFlow();delayedSpawn(2);w:OSPlus_Close(true);pump()
+       ctx.revision=5;w.SessionRevision=5;resumeSetup();finishSpawn();pump()
+       assert(not w.StudioWaiting and not selectedUI.operation and not w.IsOpen and #edits==0 and #logs==0)
+    ''',
+    'a closed drill ignores an unrelated completed spawn': r'''
+       drillFlow();delayedSpawn(2);w:OSPlus_Close(true);pump();resumeSetup()
+       snapshot.pending=false;ctx.canManageShared=true;snapshot.newBotToken='bot1';snapshot.status='Bot ready'
+       generation=generation+1;pump();pump()
+       assert(not selectedUI.operation and not w.StudioWaiting and not w.IsOpen and #edits==0 and #logs==0)
+       assert(w.overlay[10]:find('Check the roster'))
     ''',
     'placement cancellation retires the template without leaving a character request': r'''
        drillFlow();beginDrill(3);w.BotPlacing=false;pump();pump()
@@ -672,6 +725,37 @@ CASES = {
       assert(not selectedUI.token and #requests==1 and #pages==2 and pages[1]==1 and pages[2]==6)
       finishSpawn();assert(not selectedUI.operation and w.pending=='' and w.shownToken=='new' and w.studioDetail.token=='new')
       assert(#pages==2 and w.ActiveKind==6 and #requests==1 and cancelled==0 and ownChoices==0)
+    ''',
+    'Studio restores the only removed bot under its new actor token and retires Undo': r'''
+      spawnFlow();ctx.host=true;ctx.setupHeld=true;w.SessionRevision=ctx.revision
+      local removed,prior
+      function w:OSPlus_SetStudioUndoRemoval(token,name,enabled)self.undo={token=token,name=name,enabled=enabled}end
+      local read=p.botRuleSnapshot
+      p.botRuleSnapshot=function(token)
+        local bot=read(token);bot.canRemove=true;return bot
+      end
+      p.botRuleAction=function(kind,token,rule,revision)
+        assert(kind==8 and token=='bot1' and revision==4)
+        generation=generation+1;snapshot.pending=true;ctx.canManageShared=false
+      end
+      p.removalUndo=function()return removed end
+      p.undoRemoval=function(revision,token)
+        assert(token=='bot1' and revision==4 and removed.enabled)
+        generation=generation+1;snapshot.pending=true;ctx.canManageShared=false
+        return true
+      end
+      pump();assert(selectedUI.token=='bot1' and w.undo.token=='')
+      w.BotPendingRevision=4;w.BotPendingToken='bot1';w.BotPendingAction=8;pump();pump()
+      assert(not selectedUI.token and selectedUI.operation.kind==8 and w.StudioWaiting)
+      prior=table.remove(snapshot.roster,2);snapshot.pending=false;ctx.canManageShared=true
+      removed={token='bot1',name='Mako',enabled=true};snapshot.status='Bot removed';generation=generation+1;pump()
+      assert(w.undo.enabled and w.undo.name=='Mako' and not next(w.studioRows) and not selectedUI.operation)
+      w.BotPendingAction=14;pump();pump()
+      assert(w.StudioWaiting and selectedUI.operation.kind==14 and not w.undo.enabled)
+      snapshot.pending=false;ctx.canManageShared=true;snapshot.status='Bot ready';removed=nil
+      prior.token='restored';snapshot.newBotToken=prior.token;snapshot.roster[2]=prior;generation=generation+1;pump()
+      assert(selectedUI.token=='restored' and not selectedUI.operation and not w.StudioWaiting)
+      assert(w.undo.token=='' and w.studioDetail.token=='restored' and w.shownToken=='restored')
     ''',
     'first bot arriving between UI callbacks does not leave stale waiting or steal focus': r'''
       spawnFlow();table.remove(snapshot.roster,2);beginJuliette();floorClick();finishSpawn()

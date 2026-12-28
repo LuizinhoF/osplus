@@ -5,7 +5,7 @@
 -- BP reads Ody bindings into scalar snapshots; Lua never copies their hidden
 -- live storage. Pending operations retain only scalar session/mode identities.
 local M, provider = {}, nil
-local pending, latest, lastError
+local pending, latest, lastError, failedRequest
 local search, visibleBanner
 -- ECharacterRole on PMMatchmakingUIData, shared with the native mode picker.
 local roleIndex = {forward=0, goalie=1, flex=2}
@@ -627,12 +627,35 @@ local function matches(record, ctx, nativeParty)
         and ctx.stage == "active" and not ctx.handoff
         and (nativeParty.can_control or record.stage == "role" and nativeParty.guest)
 end
+local function confirmed(record, state)
+    if state.recovering or state.state ~= state.ui_state then return false end
+    -- Idle is only an intermediate result during a switch. An expired
+    -- "stopping" request must never be allowed to start its replacement.
+    return record.stage == "starting" and state.state == 2 and state.queue == record.target
+        or record.stage == "cancelling" and state.state == 1
+        or record.stage == "role" and state.state == 1 and state.role == record.target
+end
 local function finish(reason)
+    -- Keep only a scalar receipt for late feedback. It is never made pending
+    -- again and grants no authority to send another native request.
+    failedRequest = (reason == "request_timeout" or reason == "replacement_unavailable"
+        or reason == "status_unavailable") and pending or nil
     pending, lastError = nil, reason
     if reason then log("operation ended reason=" .. reason) end
 end
-local function publish(state, nativeParty)
-    local ready = not state.recovering and (state.state == 1 or state.state == 2) and state.state == state.ui_state
+local function publish(state, nativeParty, ctx)
+    local searchable = state.state == 1 or state.state == 2
+    -- A disagreement with the UI means we are waiting for native state,
+    -- including for a leader who normally has permission to control the queue.
+    local syncing = state.recovering == true or searchable and state.state ~= state.ui_state
+    local ready = searchable and not syncing
+    if failedRequest and ctx and nativeParty then
+        if not matches(failedRequest, ctx, nativeParty) or confirmed(failedRequest, state) then
+            failedRequest, lastError = nil, nil
+        end
+    end
+    local stopped = ready and state.state == 1 and nativeParty ~= nil and failedRequest ~= nil
+        and failedRequest.previous ~= "" and failedRequest.target ~= ""
     local elapsed, banner = 0, false
     if state.state == 2 and nativeParty and state.queue ~= "queue:practice" then
         -- A player can leave immediately after the search is confirmed,
@@ -649,8 +672,8 @@ local function publish(state, nativeParty)
     latest = {state=state.state, queue=state.queue, can_control=ready and nativeParty and nativeParty.can_control or false,
         role=state.role, can_role=ready and state.state==1 and state.role~=nil and nativeParty
             and (nativeParty.can_control or nativeParty.guest) or false,
-        recovering=state.recovering==true, elapsed=elapsed, nativeBanner=banner,
-        busy=pending ~= nil or state.recovering==true, pending=pending and pending.stage or "", target=pending and pending.target or "",
+        recovering=syncing, elapsed=elapsed, nativeBanner=banner, replacement_stopped=stopped,
+        busy=pending ~= nil or syncing, pending=pending and pending.stage or "", target=pending and pending.target or "",
         error=lastError, handoff=state.state >= 3 or state.handoff == true}
     return M.snapshot()
 end
@@ -689,7 +712,7 @@ function M.catalog()
         or not same(ctx.world, fresh.world) or not same(ui, freshUi) then return {}, publish(state) end
     local nativeParty = party(fresh, services)
     for _, row in ipairs(rows) do row.equipped = state.state == 2 and state.queue == row.id end
-    return rows, publish(state, nativeParty)
+    return rows, publish(state, nativeParty, fresh)
 end
 function M.setRole(role)
     assert(not pending and roleIndex[role] ~= nil, "Unavailable role selection")
@@ -697,7 +720,7 @@ function M.setRole(role)
     local state, nativeParty = status(model,ui), party(ctx,services)
     authorize(ctx,nativeParty,state,true)
     assert(state.state == 1 and state.role, "Choose a role before searching")
-    lastError = nil
+    lastError, failedRequest = nil, nil
     if state.role == role then return publish(state,nativeParty) end
     local request = receipt(ctx,nativeParty,"role",role)
     pending = request
@@ -732,7 +755,7 @@ function M.request(modeId)
         and nativeParty.key == freshParty.key and state.state == freshState.state and state.queue == freshState.queue
         and state.role == freshState.role
         and contains(freshUi, objects[modeId]), "Queue context changed during selection")
-    lastError = nil
+    lastError, failedRequest = nil, nil
     if state.state == 2 and state.queue == modeId then return publish(state, nativeParty) end
     pending = receipt(ctx, nativeParty, state.state == 2 and "stopping" or "starting", modeId, state.queue)
     pending.role, pending.player = state.role, nativeParty.player
@@ -755,7 +778,7 @@ function M.cancel()
     local state, nativeParty = status(model, ui), party(ctx, services)
     authorize(ctx, nativeParty, state)
     assert(operationGeneration == generation and not pending, "Practice changed during cancellation")
-    lastError = nil
+    lastError, failedRequest = nil, nil
     if state.state == 1 then return publish(state, nativeParty) end
     pending = receipt(ctx, nativeParty, "cancelling", "", state.queue)
     log("stop requested")
@@ -775,18 +798,17 @@ local function observe()
     local nativeParty = party(ctx, services)
     if pending then
         if not matches(pending, ctx, nativeParty) then finish("context_changed")
+        elseif confirmed(pending, state) then finish(nil)
         elseif now() >= pending.deadline then finish("request_timeout")
         elseif state.state ~= 1 and state.state ~= 2 then finish("status_unavailable")
         elseif state.recovering or state.ui_state ~= state.state then -- Wait for authoritative status.
         elseif pending.stage == "role" then
-            if state.state ~= 1 then finish("queue_changed")
-            elseif state.role == pending.target then finish(nil) end
+            if state.state ~= 1 then finish("queue_changed") end
         elseif pending.stage == "starting" then
-            if state.state == 2 then finish(state.queue ~= pending.target and "queue_changed" or nil) end
+            if state.state == 2 then finish("queue_changed") end
         elseif state.state == 2 then
             if state.queue ~= pending.previous then finish("queue_changed") end
-        elseif pending.stage == "cancelling" then finish(nil)
-        else
+        elseif pending.stage == "stopping" then
             local request, modeId = pending, pending.target
             local ok, problem = pcall(function()
                 local _, rows, objects = catalog(ctx, ui)
@@ -804,7 +826,9 @@ local function observe()
                     and freshCtx.revision ~= retiredRevision and contains(freshUi, objects[modeId])
                     and freshState.role == request.role
                     and not freshState.recovering and freshState.state == 1 and freshState.ui_state == 1, "context_changed")
-                pending.stage, pending.deadline = "starting", now()+TIMEOUT
+                local t = now()
+                if t >= request.deadline then finish("request_timeout") return end
+                pending.stage, pending.deadline = "starting", t+TIMEOUT
                 log("replacement start requested mode=" .. modeId)
                 freshUi:QueueForGameMode(objects[modeId])
             end)
@@ -812,7 +836,7 @@ local function observe()
             if not ok and pending == request then finish("replacement_unavailable") log("replacement blocked: " .. tostring(problem)) end
         end
     end
-    return publish(state, ctx.stage == "active" and nativeParty or nil)
+    return publish(state, ctx.stage == "active" and nativeParty or nil, ctx)
 end
 function M.tick()
     local ok, result = pcall(observe)
@@ -832,7 +856,7 @@ function M.stop(reason, forgetSearch)
         search = {player=pending.player, mode=pending.target, practice=true, last=now(), since=now()}
     end
     generation = generation+1
-    pending, latest, lastError = nil, nil, nil
+    pending, latest, lastError, failedRequest = nil, nil, nil, nil
     if reason then log("local operation discarded reason=" .. tostring(reason)) end
     -- Deliberately no Unqueue, acceptance, group request or world travel.
 end

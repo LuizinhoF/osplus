@@ -62,8 +62,7 @@ void FinishControls(UWidgetBlueprint* P)
     }
     Command(TEXT("StudioRetryMode"),11,11,8);
     CastChecked<UHorizontalBoxSlot>(T->FindWidget(TEXT("StudioRetryMode"))->Slot)->SetPadding(FMargin(0));
-    // The two retired buttons captured a checkpoint. Saving to the library
-    // is its own request, available in both editors beside the Retry mode.
+    // Save lives in the header. It opens the library's naming flow.
     EnsureState(P,TEXT("StudioSetupSaveEnabled"),Bool());
     if(!FindGraph(P,TEXT("OSPlus_SetSetupSaveEnabled")))
         Declare(P,TEXT("OSPlus_SetSetupSaveEnabled"),{{TEXT("Allowed"),Bool()}});
@@ -102,8 +101,7 @@ void RetryPrompt(UWidgetBlueprint* P)
         Declare(P,TEXT("OSPlus_SetRetryPending"),{{TEXT("Pending"),Bool()},{TEXT("Portuguese"),Bool()}});
     if(T->FindWidget(TEXT("StudioRetryPrompt")))return;
 
-    // The rightmost button occupies Retry’s old position. A second click
-    // there is always safe. On the field keep both choices below that row.
+    // Discard stays on the opposite side from Retry, even on a double click.
     auto* Footer=CastChecked<UVerticalBox>(T->FindWidget(TEXT("StudioFooterBody")));
     auto* Prompt=Widget<UHorizontalBox>(T,TEXT("StudioRetryPrompt"));
     Prompt->SetVisibility(ESlateVisibility::Collapsed);
@@ -111,9 +109,9 @@ void RetryPrompt(UWidgetBlueprint* P)
     auto* Warning=Label(T,TEXT("StudioRetryWarning"),TEXT(""),13);
     Warning->SetColorAndOpacity(PracticeNav::Gold);
     Warning->SetJustification(ETextJustify::Left);
-    Training::Put(Prompt,Warning,true);
-    Training::Put(Prompt,Access::Chip(T,TEXT("StudioRetryDiscard")),false,8)->SetVerticalAlignment(VAlign_Fill);
-    Training::Put(Prompt,Access::Chip(T,TEXT("StudioRetryCancel")),false,6)->SetVerticalAlignment(VAlign_Fill);
+    Training::Put(Prompt,Access::Chip(T,TEXT("StudioRetryDiscard")),false,0)->SetVerticalAlignment(VAlign_Center);
+    Training::Put(Prompt,Access::Chip(T,TEXT("StudioRetryCancel")),false,6)->SetVerticalAlignment(VAlign_Center);
+    Training::Put(Prompt,Warning,true,12);
 
     auto* Stack=CastChecked<UVerticalBox>(T->FindWidget(TEXT("StudioPhaseStack")));
     auto* Field=Widget<UVerticalBox>(T,TEXT("StudioFieldPrompt"));
@@ -134,10 +132,58 @@ void RetryPrompt(UWidgetBlueprint* P)
     Training::Put(Choices,Access::Chip(T,TEXT("StudioFieldCancel")),false,6)->SetVerticalAlignment(VAlign_Fill);
 }
 
+// Support both first authoring and upgrades from a picker with the old footer.
+void ArenaLayout(UWidgetBlueprint* P)
+{
+    auto* T=P->WidgetTree.Get();
+    if(!FindGraph(P,TEXT("OSPlus_SetRetrySummary")))
+        Declare(P,TEXT("OSPlus_SetRetrySummary"),{{TEXT("Summary"),Str()}});
+    EnsureState(P,TEXT("StudioRetryDetail"),Str());
+    auto* Prompt=CastChecked<UHorizontalBox>(T->FindWidget(TEXT("StudioRetryPrompt")));
+    for(auto* Choice:{TEXT("StudioRetryDiscard"),TEXT("StudioRetryCancel")})
+        CastChecked<UHorizontalBoxSlot>(T->FindWidget(Choice)->Slot)->SetVerticalAlignment(VAlign_Center);
+    auto* Warning=CastChecked<UTextBlock>(T->FindWidget(TEXT("StudioRetryWarning")));
+    Warning->RemoveFromParent();
+    Training::Put(Prompt,Warning,true,12);
+    Warning->SetFont(Font(11,true));
+    Warning->SetAutoWrapText(true);
+    auto* OnField=CastChecked<UTextBlock>(T->FindWidget(TEXT("StudioFieldWarning")));
+    OnField->SetFont(Font(11,true));
+    OnField->SetAutoWrapText(true);
+    CastChecked<USizeBox>(T->FindWidget(TEXT("StudioFieldWarningSize")))->SetWidthOverride(290);
+    // The map itself identifies the arena. Keep the rule toggle beside it
+    // and reserve the extra vertical space for the lineup.
+    auto* Map=CastChecked<UHorizontalBox>(T->FindWidget(TEXT("OverlayField")));
+    auto* Toggles=T->FindWidget(TEXT("OverlayConditions"));
+    if(Toggles->GetParent()!=Map)
+    {
+        Toggles->RemoveFromParent();
+        Training::Put(Map,Toggles,false,12)->SetVerticalAlignment(VAlign_Center);
+    }
+    T->FindWidget(TEXT("StudioFieldHeading"))->SetVisibility(ESlateVisibility::Collapsed);
+    T->FindWidget(TEXT("StudioLibrarySurface"))->SetVisibility(ESlateVisibility::Collapsed);
+    auto* List=CastChecked<USizeBox>(T->FindWidget(TEXT("SetupListSize")));
+    List->SetMaxDesiredHeight(316);
+    for(auto* Id:{TEXT("StudioLaunchSurface"),TEXT("StudioLineupSurface"),TEXT("StudioFieldSurface")})
+    {
+        auto* Surface=CastChecked<UBorder>(T->FindWidget(Id));
+        Surface->SetBrush(FSlateRoundedBoxBrush(FLinearColor(.013f,.029f,.058f),6.f));
+        Surface->SetPadding(FMargin(10,8));
+    }
+    for(auto* Id:{TEXT("OverlayMapsQuick"),TEXT("StudioPlaceCore"),TEXT("StudioCoreAim")})
+    {
+        auto* Item=CastChecked<UButton>(T->FindWidget(Id));
+        auto Style=Item->WidgetStyle;
+        Style.SetNormal(FSlateRoundedBoxBrush(FLinearColor(.025f,.051f,.091f),5.f,PracticeNav::Edge,1.f));
+        Style.SetHovered(FSlateRoundedBoxBrush(FLinearColor(.02f,.105f,.14f),5.f,Training::Mint,1.f));
+        Item->SetStyle(Style);
+    }
+}
+
 void Tree(UWidgetBlueprint* P)
 {
     auto* T=P->WidgetTree.Get();
-    if(T->FindWidget(TEXT("StudioTransport"))){RetryPrompt(P);FinishControls(P);return;}
+    if(T->FindWidget(TEXT("StudioTransport"))){RetryPrompt(P);FinishControls(P);ArenaLayout(P);return;}
     EnsureState(P,TEXT("StudioCoreSpeed"),Int());
     EnsureState(P,TEXT("StudioRetryHold"),Bool());
     const auto Chord=Type(UEdGraphSchema_K2::PC_Struct,FInputChord::StaticStruct());
@@ -220,6 +266,7 @@ void Tree(UWidgetBlueprint* P)
     CastChecked<USizeBox>(T->FindWidget(TEXT("SetupListSize")))->SetMaxDesiredHeight(276);
     RetryPrompt(P);
     FinishControls(P);
+    ArenaLayout(P);
 }
 
 UEdGraphPin* CanSaveSetup(Graph& G)
@@ -241,11 +288,17 @@ bool Graphs(UWidgetBlueprint* P,FString& Errors)
     }
     {
         Graph G(P,Reset(P,TEXT("OSPlus_RefreshSetupSave")));
-        auto* E=Show(G,G.Start(),TEXT("StudioSetupSave"),G.Get(TEXT("OverlayHost")));
+        auto* E=Show(G,G.Start(),TEXT("StudioSetupSave"),G.Binary(TEXT("BooleanAND"),G.Get(TEXT("OverlayHost")),OverlayPage(G)));
         G.End(G.Enabled(E,G.Get(TEXT("StudioSetupSave")),CanSaveSetup(G)));
         if(!Check(G,Errors))return false;
     }
     if(!Append(P,TEXT("OSPlus_ClearSetupIntent"),TEXT("OSPlus_RefreshSetupSave"),Errors))return false;
+    {
+        Graph G(P,Reset(P,TEXT("OSPlus_SetRetrySummary")));
+        auto* E=G.Set(G.Start(),TEXT("StudioRetryDetail"),G.In(TEXT("Summary")));
+        G.End(G.Chain(E,G.Own(TEXT("OSPlus_RefreshLaunch"))));
+        if(!Check(G,Errors))return false;
+    }
     {
         Graph G(P,Reset(P,TEXT("OSPlus_SetRetryPending")));
         auto* E=G.Set(G.Start(),TEXT("StudioRetryConfirm"),G.In(TEXT("Pending")));
@@ -296,13 +349,18 @@ bool Graphs(UWidgetBlueprint* P,FString& Errors)
         auto Text=[&](const TCHAR* Key,const TCHAR* En,const TCHAR* Pt){
             E=G.SetText(E,Key,OverlayLocalized(G,En,Pt));
         };
+        auto* Detail=G.Get(TEXT("StudioRetryDetail"));
+        auto* Empty=G.Call(UKismetStringLibrary::StaticClass(),TEXT("IsEmpty"));
+        G.Link(Detail,G.Pin(Empty,TEXT("InString")));
+        auto* Question=SelectText(G,Empty->GetReturnValuePin(),
+            OverlayLocalized(G,TEXT("Discard setup changes?"),TEXT("Descartar alterações do treino?")),G.FromString(Detail));
         for(auto* Name:{TEXT("StudioRetryWarning"),TEXT("StudioFieldWarning")})
-            Text(Name,TEXT("Discard setup changes?"),TEXT("Descartar alterações do treino?"));
+            E=G.SetText(E,Name,Question);
         for(auto* Name:{TEXT("StudioRetryDiscardLabel"),TEXT("StudioFieldDiscardLabel")})
             Text(Name,TEXT("Discard & Retry"),TEXT("Descartar e repetir"));
         for(auto* Name:{TEXT("StudioRetryCancelLabel"),TEXT("StudioFieldCancelLabel")})
             Text(Name,TEXT("Cancel"),TEXT("Cancelar"));
-        Text(TEXT("StudioLaunchHeading"),TEXT("CORE"),TEXT("NÚCLEO"));
+        Text(TEXT("StudioLaunchHeading"),TEXT("CORE LAUNCH"),TEXT("LANÇAMENTO"));
         Text(TEXT("StudioLaunchResetLabel"),TEXT("Reset"),TEXT("Restaurar"));
         Text(TEXT("StudioPlaceCoreLabel"),TEXT("Set position"),TEXT("Posicionar"));
         Text(TEXT("StudioCoreAimLabel"),TEXT("Set direction"),TEXT("Mirar"));
@@ -311,8 +369,8 @@ bool Graphs(UWidgetBlueprint* P,FString& Errors)
         Text(TEXT("StudioFasterLabel"),TEXT("+"),TEXT("+"));
         Text(TEXT("StudioSetupSaveLabel"),TEXT("SAVE"),TEXT("SALVAR"));
         E=G.SetText(E,TEXT("StudioRetryModeLabel"),SelectText(G,G.Get(TEXT("StudioRetryHold")),
-            OverlayLocalized(G,TEXT("Retry · Pause"),TEXT("Repetir · Pausar")),
-            OverlayLocalized(G,TEXT("Retry · Play"),TEXT("Repetir · Jogar"))));
+            OverlayLocalized(G,TEXT("Pause"),TEXT("Pausar")),
+            OverlayLocalized(G,TEXT("Play"),TEXT("Jogar"))));
         auto Tip=[&](const TCHAR* Name,const TCHAR* En,const TCHAR* Pt){
             auto* Set=G.Call(UWidget::StaticClass(),TEXT("SetToolTipText"),G.Get(Name));
             G.Link(OverlayLocalized(G,En,Pt),G.Pin(Set,TEXT("InToolTipText")));

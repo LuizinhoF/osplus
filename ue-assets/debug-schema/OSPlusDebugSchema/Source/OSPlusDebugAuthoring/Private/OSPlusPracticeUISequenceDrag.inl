@@ -43,6 +43,39 @@ void RowLayout(UWidgetBlueprint* P,UWidgetBlueprint* R)
     // The insertion marks and the gap beneath the editor must hit the row
     // even when the cursor is no longer over its Button.
     T->RootWidget->SetVisibility(ESlateVisibility::Visible);
+    if(!T->FindWidget(TEXT("StepWaitTools")))
+    {
+        auto* Header=CastChecked<UButton>(T->FindWidget(TEXT("SequenceRowButton")));
+        auto* Rows=CastChecked<UVerticalBox>(T->FindWidget(TEXT("StudioRowBody")));
+        const int32 At=Rows->GetChildIndex(Header);
+        Header->RemoveFromParent();
+        auto* Strip=Widget<UHorizontalBox>(T,TEXT("StepHeaderStrip"));
+        Rows->InsertChildAt(At,Strip);
+        auto* Slot=Training::Put(Strip,Header,true);
+        Slot->SetVerticalAlignment(VAlign_Fill);
+        auto* Actions=Widget<UHorizontalBox>(T,TEXT("StepWaitTools"));
+        Actions->SetVisibility(ESlateVisibility::Collapsed);
+        Training::Put(Strip,Actions,false,4);
+        for(bool Plus:{false,true})
+        {
+            auto* Adjust=Button(T,Plus?TEXT("StepWaitPlus"):TEXT("StepWaitMinus"),Plus?TEXT("+"):TEXT("-"),15);
+            Adjust->SetToolTipText(FText::FromString(Plus?TEXT("+50 ms"):TEXT("-50 ms")));
+            Training::Put(Actions,Adjust,false,Plus?3:0);
+        }
+        // Keep position and action on the left, the editable value on the
+        // right. Retain both original labels so drag previews can reuse them.
+        auto* Body=CastChecked<UHorizontalBox>(T->FindWidget(TEXT("SequenceRowBody")));
+        auto* LabelColumn=T->FindWidget(TEXT("SequenceRowTexts"));
+        auto* TitleSlot=CastChecked<UHorizontalBoxSlot>(LabelColumn->Slot);
+        TitleSlot->SetVerticalAlignment(VAlign_Center);
+        auto* Value=CastChecked<UTextBlock>(T->FindWidget(TEXT("SequenceRowDetail")));
+        Value->RemoveFromParent();
+        Value->SetFont(Font(13));Value->SetJustification(ETextJustify::Right);
+        auto* DetailSlot=CastChecked<UHorizontalBoxSlot>(Body->InsertChildAt(Body->GetChildIndex(LabelColumn)+1,Value));
+        auto Share=FSlateChildSize(ESlateSizeRule::Fill);Share.Value=1.5f;
+        DetailSlot->SetSize(Share);DetailSlot->SetVerticalAlignment(VAlign_Center);
+        CastChecked<UButtonSlot>(Header->GetContentSlot())->SetPadding(FMargin(4,6));
+    }
     if(T->FindWidget(TEXT("StepGrip")))return;
     auto* Body=CastChecked<UHorizontalBox>(T->FindWidget(TEXT("SequenceRowBody")));
     auto* Grip=Widget<UVerticalBox>(T,TEXT("StepGrip"));
@@ -245,6 +278,26 @@ bool Build(UWidgetBlueprint* P,UWidgetBlueprint* R,FString& Errors)
 {
     auto* PC=P->GeneratedClass.Get();
     auto* RC=R->GeneratedClass.Get();
+    {
+        // The stepper is a sibling of SequenceRowButton. It never captures a
+        // drag or changes which step owns the expanded editor.
+        Graph G(R,OverlayEvents(R,TEXT("SequenceWaitEvents")));
+        for(bool Plus:{false,true})
+        {
+            auto* Click=Bound(G,Plus?TEXT("StepWaitPlus"):TEXT("StepWaitMinus"),TEXT("OnClicked"));
+            auto* Parent=G.CastTo(G.Get(TEXT("RowParent")),PC);
+            auto* E=G.Guard(G.Pin(Click,UEdGraphSchema_K2::PN_Then),G.Valid(Parent));
+            auto* Contains=G.Call(UPanelWidget::StaticClass(),TEXT("HasChild"),G.Get(TEXT("SequenceRows"),PC,Parent));
+            G.Link(G.Self,G.Pin(Contains,TEXT("Content")));
+            E=G.Guard(E,Contains->GetReturnValuePin());
+            auto* Request=G.Call(PC,TEXT("OSPlus_SequenceRequest"),Parent);
+            G.Lit(Request,TEXT("Action"),Plus?TEXT("26"):TEXT("25"));
+            G.Link(G.Get(TEXT("RowIndex")),G.Pin(Request,TEXT("Index")));
+            G.Link(G.Get(TEXT("RowGeneration")),G.Pin(Request,TEXT("Generation")));
+            G.Chain(E,Request);
+        }
+        if(!Check(G,Errors))return false;
+    }
     {
         Graph G(R,Reset(R,TEXT("OSPlus_EndSequenceDrag")));
         auto* E=G.Guard(G.Start(),G.Binary(TEXT("EqualEqual_ObjectObject"),G.Get(TEXT("RowActiveDrag")),G.In(TEXT("Operation"))));

@@ -123,6 +123,16 @@ function M.new(d)
             edits.controllers[row.token]=row.controller
         end
     end
+    local function botRebound(old,new,restoring)
+        -- Undo restores the edited bot. Keep its explicit edits visible to
+        -- Discard & Retry, without attributing normal movement or XP to it.
+        edits.controllers[old.token],edits.controllers[new.token]=nil,new.controller
+        for _,values in ipairs({edits.levels,edits.positions})do
+            local prior=values[old.controller]
+            values[old.controller],values[new.controller]=nil,nil
+            if not restoring then values[new.controller]=prior end
+        end
+    end
     resetSceneEdits()
     local function retryEdits(saved)
         local diff={}
@@ -324,6 +334,12 @@ function M.new(d)
         return {present=true,position=vector(core:K2_GetActorLocation()),rotation=rotation(core:K2_GetActorRotation()),
             velocity=vector(core.CharacterMovement.Velocity)}
     end
+    local function validateLevel(row,ps)
+        -- Raw points include progress inside the displayed level.
+        assert(row.progression<=integer(ps:GetMaxCharacterLevel(),1,2147483647,"level cap")
+            and row.levelMilestone==integer(ps.LevelMilestone,1,2147483647,"level milestone"),
+            "Level limits changed. Start a new setup.")
+    end
     local function validate(saved,mode)
         local w,_,gm,gs=context()
         goals:validate(saved.goals,mode);hazards:validate(saved.hazards,mode)
@@ -341,11 +357,7 @@ function M.new(d)
         for _,s in ipairs(saved.participants)do
             assert(current[s.token],"Participants changed. Start a new setup.")
             local now,ps,_,pawn=participant(s.token,true,s,mode=="retry");assert(sameParticipant(s,now))
-            -- Restore uses raw points, including progress inside the displayed
-            -- level. Reject changed limits before retiring creations or serving.
-            assert(s.progression<=integer(ps:GetMaxCharacterLevel(),1,2147483647,"level cap")
-                and s.levelMilestone==integer(ps.LevelMilestone,1,2147483647,"level milestone"),
-                "Level limits changed. Start a new setup.")
+            validateLevel(s,ps)
             if mode=="start"then
                 assert(now.progression==s.progression,"A participant's level changed after Retry. Start a new setup.")
                 assert(math.abs(now.energy-s.energy)<0.05,"A participant's energy changed after Retry. Start a new setup.")
@@ -373,6 +385,32 @@ function M.new(d)
         checkCancellation()
         local now,ps,controller,pawn=participant(s.token,false,s,allowDead);assert(sameParticipant(s,now))
         return ps,controller,pawn
+    end
+    local function rebindBot(saved,oldToken,newToken)
+        -- Only the editor's confirmed removal and spawn receipts enter here.
+        -- Never infer a replacement from a matching striker or roster order.
+        local world,_,_,gs=context()
+        assert(key(gs.CurrentTerrainData)==saved.terrain,"Arena changed. Start a new setup.")
+        local fresh=participant(newToken,true)
+        local old
+        for _,row in ipairs(saved.participants)do
+            assert(row.token~=newToken and row.ps~=fresh.ps and row.controller~=fresh.controller
+                and row.pawn~=fresh.pawn,"Replacement bot already belongs to the setup")
+            if row.token==oldToken then old=row end
+        end
+        assert(old and old.bot and fresh.bot,"Only a removed Practice bot can be restored")
+        for i=1,integer(gs.PlayerArray:GetArrayNum(),1,12,"roster")do
+            local ps=unwrap(gs.PlayerArray[i])
+            assert(not live(ps,world)or key(ps)~=old.ps,"Previous Practice bot is still present")
+        end
+        -- Keep the checkpoint's transform, progression, energy, layout and
+        -- presentation requirements. Only the native identities are new.
+        local replacement={}
+        for k,v in pairs(old)do replacement[k]=v end
+        replacement.token,replacement.ps,replacement.controller,replacement.pawn=newToken,fresh.ps,fresh.controller,fresh.pawn
+        assert(sameParticipant(replacement,fresh))
+        validateLevel(replacement,resolveSaved(replacement,true))
+        return replacement
     end
     local function syncOvertime()
         local controls=d.controls()
@@ -662,6 +700,7 @@ function M.new(d)
         for _,row in ipairs(d.controls():snapshot().roster)do
             local member,ps=participant(row.token,true)
             member.levelMilestone=integer(ps.LevelMilestone,1,2147483647,"level milestone")
+            if row.isBot and d.captureBot then member.botLayout=d.captureBot(row)end
             s.participants[#s.participants+1]=member
         end
         return s
@@ -694,7 +733,7 @@ function M.new(d)
         -- include the bot drill's new Core in the readiness checks. Only
         -- this attempt's detached scene changes, never the checkpoint.
         local serve=false
-        if progress and not s.core.present then
+        if progress and progress.play and not s.core.present then
             serve=progress.hasRules or s.launch~=nil
             for _,row in ipairs(s.participants)do if row.bot then serve=true;break end end
         end
@@ -785,6 +824,34 @@ function M.new(d)
 
     -- Sample only the current world and the saved roster. A paused world
     -- cannot advance a gameplay timer or an animation to signal readiness.
+    local function participantsReady(w,gs,participants,verifyPositions)
+        local players=gs.PlayerArray
+        local count=integer(players:GetArrayNum(),0,12,"roster")
+        assert(count==#participants,"Participants changed during Retry")
+        local byId={}
+        for i=1,count do
+            local ps=unwrap(players[i])
+            if not live(ps,w)then return false end
+            byId[key(ps)]=ps
+        end
+        for _,row in ipairs(participants)do
+            local ps=assert(byId[row.ps],"Saved participant left Practice")
+            local pawn=ps:GetPawn()
+            if not live(pawn,w)then return false end
+            assert(key(pawn)==row.pawn,"Saved participant changed during Retry")
+            if not pawn:IsFullyInitialized()or pawn:IsDead()or not valid(pawn.CharacterMovement)
+                or not valid(pawn:GetSkinData())then return false end
+            if verifyPositions then
+                assert(near(vector(pawn:K2_GetActorLocation()),row.position,1),"A participant moved after Retry")
+            end
+            if row.hadMesh then
+                local mesh=pawn.Mesh
+                if not valid(mesh)or not valid(mesh:GetSkeletalMeshAsset())
+                    or row.hadAnimation and not valid(mesh:GetAnimInstance())then return false end
+            end
+        end
+        return true
+    end
     local function fieldReady(s,verified)
         local w,_,gm,gs=context()
         if not d.terrainReady(w,gs.CurrentTerrainData)then return false end
@@ -796,32 +863,7 @@ function M.new(d)
         else
             assert(not valid(gs.CurrentRock),"Practice Core changed during Retry")
         end
-        local players=gs.PlayerArray
-        local count=integer(players:GetArrayNum(),0,12,"roster")
-        assert(count==#s.participants,"Participants changed during Retry")
-        local byId={}
-        for i=1,count do
-            local ps=unwrap(players[i])
-            if not live(ps,w)then return false end
-            byId[key(ps)]=ps
-        end
-        for _,row in ipairs(s.participants)do
-            local ps=assert(byId[row.ps],"Saved participant left Practice")
-            local pawn=ps:GetPawn()
-            if not live(pawn,w)then return false end
-            assert(key(pawn)==row.pawn,"Saved participant changed during Retry")
-            if not pawn:IsFullyInitialized()or pawn:IsDead()or not valid(pawn.CharacterMovement)
-                or not valid(pawn:GetSkinData())then return false end
-            if verified then
-                assert(near(vector(pawn:K2_GetActorLocation()),row.position,1),"A participant moved after Retry")
-            end
-            if row.hadMesh then
-                local mesh=pawn.Mesh
-                if not valid(mesh)or not valid(mesh:GetSkeletalMeshAsset())
-                    or row.hadAnimation and not valid(mesh:GetAnimInstance())then return false end
-            end
-        end
-        return true
+        return participantsReady(w,gs,s.participants,verified)
     end
 
     -- Never yield with UE objects or borrowed structs on the stack. Each
@@ -912,6 +954,7 @@ function M.new(d)
         end,
         captureRun=function()return captureScene(true)end,prepareLaunch=prepareLaunch,
         retryEdits=retryEdits,resetSceneEdits=resetSceneEdits,layoutCheckpoint=d.layoutCheckpoint,
+        rebindBot=rebindBot,botRebound=botRebound,
         validate=validate,beforeRetry=d.beforeRetry,log=d.log,validateRetryRules=d.validateRetryRules,
         restore=restore,stageRetry=d.retryFrame~=nil,retryPhase=d.retryPhase,armRetryRules=d.armRetryRules,
         startCore=function(s)
@@ -934,7 +977,17 @@ function M.new(d)
             local keepsLive=hazardFactory.keepsLive and hazardFactory.keepsLive(path(gs.CurrentTerrainData))
             return transaction(function()pause:acquire();return true end),keepsLive
         end,
-        validateEdit=function()context();return pause:requireOwned()end,
+        validateEdit=function(restoredParticipants)
+            local w,_,_,gs=context()
+            pause:requireOwned()
+            -- Start can follow a held Retry much later. Recheck presentation
+            -- without comparing the newly edited positions or Core launch.
+            if restoredParticipants then
+                assert(d.terrainReady(w,gs.CurrentTerrainData),"Wait for the arena to finish loading")
+                assert(participantsReady(w,gs,restoredParticipants,false),"Wait for all participants to respawn")
+            end
+            return true
+        end,
         resume=function(beforeResume)
             return transaction(function()
                 local _,_,_,gs=context();pause:requireOwned()

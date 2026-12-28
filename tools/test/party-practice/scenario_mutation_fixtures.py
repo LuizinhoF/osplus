@@ -84,7 +84,8 @@ RUNTIME={configure=function(_,spec)RULE_WRITES=RULE_WRITES+1;CONFIGURED=spec end
  retireBot=function()RULE_WRITES=RULE_WRITES+1 end,place=function()RULE_WRITES=RULE_WRITES+1 end,
  arm=function()RULE_WRITES=RULE_WRITES+1;return true end,run=function()RULE_WRITES=RULE_WRITES+1;return true end}
 function M.ensureBotRules()return RUNTIME end
-function M.setupSnapshot()return {canSpawnBots=true}end
+function M.setupSnapshot()return {canSpawnBots=true,roster={{token="bot",isBot=true}}}end
+function M.captureRemoval(row)return {token=row.token,name="Kai"}end
 function M.botRuleSnapshot()return {allowed=true,canRemove=true}end
 function botRuleSpec(token,rule)return {bot_token=token,steps=rule.steps,delay=0,exit_lead=0,trigger_kind='manual'}end
 function reject(fn,reason)

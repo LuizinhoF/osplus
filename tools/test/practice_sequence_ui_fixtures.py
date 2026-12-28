@@ -30,6 +30,14 @@ end
 function w:OSPlus_AddSequenceStep(index,label,detail,selected,executing)sequenceRows[index]={label=label,detail=detail,selected=selected,executing=executing}end
 function w:OSPlus_SetSequenceEditor(...)self.editor={...}end
 function w:OSPlus_SetBotBehavior(...)self.behavior={...};self.behaviorUpdates=(self.behaviorUpdates or 0)+1 end
+function compactEditor()
+ function w:OSPlus_SetStudioStepContext(overlap,timing)
+   self.canOverlap=overlap;self.timing=timing;self.contextUpdates=(self.contextUpdates or 0)+1
+ end
+ function w:OSPlus_SetStudioWait(index,ms)
+   assert(sequenceRows[index]);sequenceRows[index].wait=ms
+ end
+end
 function w:OSPlus_SelectSequenceStep(index,status)
  assert(index==0 or sequenceRows[index]);self.selectionUpdates=(self.selectionUpdates or 0)+1
  assert(type(status)=='string');self.progress[2]=status
@@ -100,6 +108,80 @@ function drag(source,destination)
 end
 '''
 CASES = {
+    'direct final bot removal clears the field once and Undo restores the route under a fresh token': r'''
+       compactEditor()
+       local points,retirements={},0
+       function w:OSPlus_ClearStudioStepPoints()points={}end
+       function w:OSPlus_SetStudioStepPoint(i,kind,x,y,z)points[i]=x end
+       function w:OSPlus_ClearStudioContext()retirements=retirements+1;points={}end
+       snapshot.canRemove=true;scripted();undoWidget()
+       assert(points[1]==18 and points[3]==88)
+       failRequest=true;action(8);assert(retirements==0 and points[1]==18)
+       failRequest=false;action(8)
+       assert(adapter.operation.kind==8 and not adapter.token and retirements==1 and not next(points))
+       local reads=snapshots;tick();adapter.operation=nil;removed={token='bot1',name='Kai',enabled=true};tick();tick()
+       assert(w.IsOpen and w.ActiveKind==6 and retirements==1 and not next(points) and snapshots==reads)
+       action(14);assert(adapter.operation.kind==14 and #undoRequests==1 and not next(points))
+       adapter.operation=nil;removed=nil;snapshot.token='bot2';adapter:select('bot2');tick()
+       assert(points[1]==18 and points[3]==88 and retirements==1 and w.undo.token=='')
+    ''',
+    'widget with only a route reset still clears removed waypoints': r'''
+       local clears=0
+       function w:OSPlus_ClearStudioStepPoints()clears=clears+1 end
+       scripted();assert(clears==1);action(8);tick();assert(clears==2 and not adapter.token)
+    ''',
+    'context separates aim and timing, follows selection and preserves row widgets': r'''
+       compactEditor();scripted()
+       assert(sequenceRows[1].label=='Move' and sequenceRows[1].detail=='While moving')
+       assert(sequenceRows[3].detail=='Aim · Marked point' and sequenceRows[2].wait==300)
+       local reads,builds=snapshots,sequenceBuilds
+       sequence(1,1);assert(w.canOverlap and w.timing=='' and w.behavior[3])
+       sequence(1,3);assert(not w.canOverlap and w.timing=='300 ms after movement starts')
+       assert(reads==snapshots and builds==sequenceBuilds)
+       sequence(1,1);sequence(15);assert(not w.behavior[3] and sequenceRows[1].detail=='Wait for arrival')
+       sequence(1,3);assert(w.timing=='300 ms after arrival')
+       pt=true;tick();assert(w.timing=='300 ms após a chegada' and sequenceRows[3].detail=='Mira · Ponto marcado')
+       sequence(1,3);assert(not w.canOverlap and w.timing=='')
+    ''',
+    'a second move always waits and keeps saved overlap for future steps': r'''
+       compactEditor();scripted();sequence(1,1)
+       sequence(5);assert(snapshot.steps[1].overlap and snapshot.steps[2].kind=='move')
+       sequence(1,1);assert(not w.canOverlap and sequenceRows[1].detail=='Wait for arrival')
+       sequence(15);assert(#requests==1 and snapshot.steps[1].overlap)
+       sequence(8);assert(w.canOverlap and snapshot.steps[1].overlap and sequenceRows[1].detail=='While moving')
+    ''',
+    'inline wait buttons preserve selection, respect bounds and support undo': r'''
+       compactEditor();scripted();sequence(1,3)
+       sequence(25,2);assert(snapshot.steps[2].seconds==.25 and w.editor[1]==3 and sequenceRows[2].wait==250)
+       assert(w.timing=='250 ms after movement starts')
+       sequence(26,2);assert(snapshot.steps[2].seconds==.3 and w.editor[1]==3)
+       sequence(8);assert(snapshot.steps[2].seconds==.25 and w.editor[1]==3)
+       sequence(1,3);sequence(26,4);assert(w.editor[1]==0 and snapshot.steps[4].seconds==.35)
+       snapshot.steps[2].seconds=.01;snapshot.steps[4].seconds=59.99;generation=generation+1;tick()
+       sequence(25,2);sequence(26,4);assert(sequenceRows[2].wait==0 and sequenceRows[4].wait==60000)
+       local count=#requests;sequence(25,2);sequence(26,4);assert(#requests==count)
+    ''',
+    'inline waits ignore wrong type, stale, competing, unpaused and unauthorized edits': r'''
+       compactEditor();scripted();sequence(25,1);sequence(26,3)
+       ctx.setupHeld=false;sequence(25,2);ctx.setupHeld=true;ctx.host=false;sequence(26,2)
+       ctx.host=true;w.SetupPendingAction=1;sequence(25,4);w.SetupPendingAction=0
+       setup.pending=true;sequence(25,2);setup.pending=false
+       w.SequenceGeneration=w.SequenceGeneration-1;sequence(26,4)
+       assert(#requests==0 and snapshot.steps[2].seconds==.3 and snapshot.steps[4].seconds==.3)
+       ctx.canManageShared=false;tick();assert(not sequenceRows[2].wait)
+    ''',
+    'first action reflects WHEN changes without rebuilding the sequence': r'''
+       compactEditor();snapshot.target=1;snapshot.trigger=3;snapshot.reactionMs=120;tick()
+       sequence(1,1);assert(w.timing=='120 ms after Core enters range' and sequenceRows[1].detail=='Aim · Core')
+       local builds=sequenceBuilds
+       snapshot.trigger=4;snapshot.exitLeadMs=180;generation=generation+1;tick()
+       assert(w.timing=='180 ms before predicted Core exit' and builds==sequenceBuilds)
+       snapshot.trigger=2;snapshot.triggerSlot=1;generation=generation+1;tick()
+       assert(w.timing=='120 ms after I use Primary')
+       snapshot.trigger=1;generation=generation+1;tick();assert(w.timing=='120 ms after Start')
+       snapshot.trigger=0;generation=generation+1;tick();assert(w.timing=='On Start')
+       local updates=w.contextUpdates;generation=generation+1;tick();assert(updates==w.contextUpdates and builds==sequenceBuilds)
+    ''',
     'overview is the default and reselecting the open step collapses without touching gameplay or progress': r'''
        scripted()
        assert(w.editor[1]==0 and w.SequenceSelectedIndex==0 and w.sequenceCount==4)
@@ -902,6 +984,22 @@ def connect_runtime(lua, loader):
 
 
 INTEGRATION = {
+    'default Move then nudged Wait starts timing only on arrival and dispatches one Strike': r'''
+       compactEditor();ctx.host=true;ctx.setupHeld=true;w.SessionRevision=ctx.revision
+       p.setupSnapshot=function()local s=M.setupSnapshot();s.canManageShared=true;return s end
+       tick();w.BotPendingX=400;w.BotPendingY=-235;pick(10,0)
+       sequence(4);sequence(3);sequence(25,2)
+       assert(w.editor[1]==3 and w.timing=='250 ms after arrival' and not row(botRules).spec.steps[1].overlap)
+       local saved=M.captureScenarioRules(true)
+       assert(saved[1].steps[2].seconds==.25 and not saved[1].steps[1].overlap)
+       ctx.setupHeld=false;action(2);botRules:pump()
+       local h=HELPERS[#HELPERS]
+       assert(count('move')==1 and count('schedule')==0 and count('cast')==0)
+       finish(botRules,h,1);botRules:pump()
+       assert(count('schedule')==1 and h.delay==.25 and count('cast')==0)
+       botRules:timerElapsed(h,h.generation);botRules:pump()
+       assert(count('cast')==1 and row(botRules).state=='complete' and h.LastCommand.slot==1 and #logs==0)
+    ''',
     'drag from the collapsed list changes native dispatch order exactly once': r'''
        ctx.host=true;w.SessionRevision=ctx.revision
        p.setupSnapshot=function()local s=M.setupSnapshot();s.canManageShared=true;return s end
