@@ -12,10 +12,11 @@ This exists because the prior `docs/vision.md` recorded "locks" without options,
 | `_TEMPLATE.md` | Template to copy. Has required sections and enforces the ≥2-options rule. |
 | `_archive/` | Superseded documents preserved for historical reference. |
 
-## When is an ADR required?
+## When to record a decision
 
 Write one before treating any of these as decided:
 
+- Native menu replacements and significant overrides of native behavior, even when the screen looks the same. Explain the [player benefit](../design-principles.md), what OSPlus takes over, what stays native and what happens if the override fails.
 - A choice that, if changed later, would force a rewrite across multiple subsystems.
 - A choice another agent would reasonably call "a lock" — identity model, persistence location, state ownership, wire protocol, trust boundary, API contract shape.
 - A choice that commits operational cost (new infra component, new service to run, new dependency to monitor).

@@ -1,4 +1,6 @@
-# OSPlus design principles
+# Omega Strikers gameplay principles
+
+These principles describe what players rely on in matches. Use them alongside the [OSPlus design principles](../design-principles.md) for interfaces and systems.
 
 The seven cross-cutting design constraints that govern any
 gameplay-touching OSPlus feature. Originally enumerated in

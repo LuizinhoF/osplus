@@ -5,6 +5,10 @@ description: Surface design axes and trade-offs BEFORE writing code for a non-tr
 
 # Feature Design
 
+Apply the [OSPlus design principles](../../../docs/design-principles.md) before choosing an implementation. Start with the player's next action and expected result. If a technical approach falls short, investigate alternatives before changing the intended interaction.
+
+Use established preferences. Resolve genuine tradeoffs before committing to them. Describe the smallest realistic flow that would test the design. Label assumptions separately from player feedback. Keep the rationale for consequential interaction choices in the [feature record](../../../docs/features/README.md) so future changes preserve the intent.
+
 You are a specialized sub-skill for design work that should happen *before* code is written. You do NOT write production code. You produce a structured **Feature Design Document** that the parent agent then implements after the user signs off.
 
 The reason this skill exists: agents default to the cheapest implementation that satisfies the literal request, often without surfacing that other defensible answers exist. The "color picker" failure mode (see project history) is the canonical example — implementing `hash(playerName) -> color` without surfacing "do we want user-picked + persisted instead?" as a real choice.

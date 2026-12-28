@@ -24,6 +24,8 @@ Existing tracker sites show match history and win-rates but (a) can't capture re
 
 ## Wedge + long-horizon shape
 
+Unlockables are a near-term priority. Profiles and community events could give players more ways to earn and show rewards.
+
 **v1 wedge:** **in-game profile + unlockables, fed by community events.**
 
 - **Profile** surfaces stats *in-game* that external tracker sites can't get at (redirects, per-character data) via runtime observation of game state.
@@ -34,7 +36,13 @@ Existing tracker sites show match history and win-rates but (a) can't capture re
 
 **Long-horizon shape:** OSPlus becomes the substrate that other in-game layers plug into — queue intelligence (v2 priority, attacks problem #1 directly with a signal source), richer event tooling, and eventually community-submitted content pipelines. The core bet: if players keep OSPlus installed for the wedge, every future layer gets distribution for free.
 
-## Anti-goals
+## Boundaries
+
+Players should be able to try something, adjust it and get back to play quickly. Judge a change by the work it saves on a real attempt. Consider the first use, the tenth repeat and what happens if a match is found midway. Apply the [OSPlus design principles](design-principles.md) to both interfaces and the systems behind them.
+
+Reuse, extend or redesign native UI according to the player benefit. Major redesigns and overrides of native behavior are in scope. Preserve the interactions and data players rely on or explain the intended change. Record native menu replacements and significant behavior overrides as [architectural decisions](decisions/README.md#when-to-record-a-decision).
+
+### Anti-goals
 
 OSPlus explicitly does NOT:
 
@@ -43,7 +51,6 @@ OSPlus explicitly does NOT:
 - **Carry NSFW/NSFL content.** Mod follows the base-game audience rating.
 - **Ship pure silliness / caricature content.** Fun that reinforces retention is fine; meme-maxxing that turns OSPlus into a joke is not.
 - **Cross-game.** OSPlus is OS-only.
-- **Replace native game UI wholesale.** Additive surfaces are the default. Targeted menu replacement is case-by-case and requires an ADR — it fights the (unlikely but non-zero) possibility of Odyssey ever shipping a UI update.
 - **Assume Odyssey cooperation.** No features that depend on an official API, partnership, or ToS waiver.
 
 **In-scope but explicitly long-tail (not v1 design drivers):**

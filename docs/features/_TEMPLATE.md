@@ -16,6 +16,8 @@
 
 **Problem:** <1-2 sentences. What is the user-facing problem this feature addresses? Concrete, not abstract.>
 
+What is the player trying to do? Describe the [intended experience](../design-principles.md) before choosing how to build it. What should survive a mistake or interruption?
+
 **Audience:** <Which slice of the OSPlus audience does this serve? Newbies? Veterans? All? Reference `docs/product.md` audience definition.>
 
 **Wedge fit:** <How does this serve the in-game-profile + community-events wedge? If it doesn't, justify why we're building it anyway.>
@@ -53,6 +55,8 @@
 
 ## Design
 *(Stage 4 — Feature design. Filled by the `feature-design` skill after Stage 3 verdict + sign-off.)*
+
+Describe the interaction and why it works for the player. If a constraint changed the experience, what alternative did we try and what compromise remains? Link shared contracts.
 
 **Approach (1 paragraph):** <Plain-language description of the chosen implementation. References the chosen option per axis.>
 

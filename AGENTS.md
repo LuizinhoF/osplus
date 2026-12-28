@@ -4,10 +4,12 @@ OSPlus is a community-maintained mod layer for Omega Strikers. The product-level
 
 Entry point for any AI coding agent in this repo. If you need depth, link to a doc; don't inline.
 
+Design from the player's perspective before choosing an implementation. If a constraint would change the experience, verify it, explore alternatives and make the tradeoff explicit. Carry established choices forward from the relevant feature and decision records.
+
 ## Pre-work reading (in order)
 
 1. This file.
-2. [`docs/product.md`](./docs/product.md) — product definition. Audience, problem, wedge, anti-goals, hard constraints. Read at the start of every session.
+2. Read [the product](./docs/product.md) and [OSPlus design principles](./docs/design-principles.md) once per session and check `git status -sb`.
 3. [`docs/dev-cycle.md`](./docs/dev-cycle.md) — how features get from idea to shipped. The 6-stage lifecycle, back-edges, default-paired stance. Read before any feature work.
 4. [`docs/game/`](./docs/game/) — **player-side reality of Omega Strikers**: screens, navigation, match lifecycle, in-match UX, player systems, design principles. The *what does the game look and feel like to the player* layer. Mandatory before designing any feature whose acceptance criteria mention what the player will see, do, or perceive — i.e. nearly all of them. Cross-references engine-internal names via `docs/glossary.md` but does not duplicate `docs/engine/`. Per-topic files under [`docs/game/README.md`](./docs/game/README.md); the original monolithic [`OMEGA_STRIKERS_GAME.md`](./docs/game/OMEGA_STRIKERS_GAME.md) is now a redirect index.
 5. [`docs/glossary.md`](./docs/glossary.md) — bidirectional concept catalog bridging `docs/game/` (player-side) and `docs/engine/` (engine-side). Reference, not a narrative — consult when you encounter a term and want the canonical mapping (player concept ↔ engine class names + identity key + open questions). Small. Read once to know what's in it; deep-link into specific entries during work.
